@@ -394,6 +394,7 @@ handle_mime() {
 
         ## SQLite
         *sqlite3)
+            return  # DISABLED: creates .wal,shm despite ?mode=ro
             ## Preview as text conversion
             sqlite_tables="$( sqlite3 "file:${FILE_PATH}?mode=ro" '.tables' )" \
                 || exit 1

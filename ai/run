@@ -176,8 +176,6 @@ rargs=(\
   # --mount=type=bind,src=$HOME/.netrc,dst=/home/user/.netrc,ro=true
   # --mount=type=bind,src=$HOME/.docker/config.json,dst=/home/user/.docker/config.json,ro=true
 
-  --mount=type=bind,"src=/usr/lib/python3.14/site-packages/ranger,dst=/usr/lib/python3.14/site-packages/ranger,ro=true"
-
   # -v "$HOME/.aider.conf.yml":/root/.aider.conf.yml \
   # -v "$HOME/.aider.input.history":/root/.aider.input.history \
   # -v "$HOME/.aider.chat.history.md":/root/.aider.chat.history.md \
@@ -212,6 +210,11 @@ in aic)
   rargs+=(
     --mount=type=bind,"src=/cache/irome_db,dst=/cache/irome_db,ro=true,bind-propagation=rslave"
     --mount=type=bind,"src=/media/pro/vd,dst=/media/pro/vd,ro=true,bind-propagation=rslave"
+
+    --mount=type=bind,"src=/usr/lib/python3.14/site-packages/ranger,dst=/usr/lib/python3.14/site-packages/ranger,ro=true"
+  )
+  [[ $(realpath "$repodir") == $(realpath /d/airy) ]] || rargs+=(
+    --mount=type=bind,"src=/data/aura/airy/ranger/plugins,dst=/data/aura/airy/ranger/plugins,ro=false,bind-propagation=rslave"
   )
 
 ;; aid)
