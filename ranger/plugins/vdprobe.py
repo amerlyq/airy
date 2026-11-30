@@ -42,7 +42,7 @@ SLOW = 30e-6  # ... and the last 256 files cost more than this each (cold stat /
 FMT = "General;%Duration%\t%Video_Format_List%\t%CompleteName%\\n"
 
 # CLI scan policy (yours)
-ANIM_ROOT = "/media/hpx/vd_ssdt5"  # under it: keep everything, incl. *-pics dirs
+ANIM_ROOT = "/media/lexar/vd_ssdt5"  # under it: keep everything, incl. *-pics dirs
 SKIP_EXT = (".~1~", ".~2~", ".~3~", ".part", ".gif")  # never opened
 # non-native video containers worth sending to mediainfo (AVI is matched separately);
 # every other unknown magic (jpeg/png/gif/text/...) is "not media" without fallback
@@ -271,7 +271,7 @@ def _mediainfo_one(path):
 
 
 # ── cache ─────────────────────────────────────────────────────────────────────
-_CACHE_ROOT = os.environ.get("VDPROBE_CACHE_ROOT") or "/cache/irome_db"
+_CACHE_ROOT = os.environ.get("VDPROBE_CACHE_ROOT") or "/media/lexar/irome_db"
 _STORE_ROOT = os.path.join(_CACHE_ROOT, "stores")
 _STORE_DB = os.path.join(_STORE_ROOT, "vdprobe.sqlite3")
 _media_store = inocache.Store(
@@ -677,6 +677,7 @@ def resolve(paths, workers=WORKERS, stated=None):
     return out
 
 
+# TODO: run mediainfo in parallel -- for e.g. irome_root with 4k .flv
 def _mediainfo_batch(items):
     got = []
     for i in range(0, len(items), 200):

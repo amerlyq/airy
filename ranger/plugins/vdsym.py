@@ -716,8 +716,8 @@ class vdsym(Command):
     Search VD files and their symlink dashboards.
     """
 
-    data_roots = ("/media/pro/vd", "/media/pro/cache_vd", "/media/hpx/vd_ssdt5")
-    view_root = "/media/lexar/irome"
+    data_roots = ("/media/lexar/vd", "/media/lexar/cache_vd", "/media/lexar/vd_ssdt5", "/media/lexar/irome")
+    view_root = "/media/lexar/irome_view"
 
     _parsed: tuple[set[str], list[str], str | None] | None = None
     _names_cache: list[str] | None = None

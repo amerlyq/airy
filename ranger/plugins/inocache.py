@@ -33,9 +33,8 @@ import sqlite3
 import threading
 from zlib import crc32
 
-ROOT = os.path.join(
-    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "vd"
-)
+ROOT = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "vd")
+# ROOT = "/media/lexar/irome_db/cache")
 FLUSH_EVERY = 64
 _MISS = object()
 _ALL: list[Store] = []
