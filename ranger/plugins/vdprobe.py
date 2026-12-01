@@ -2,9 +2,17 @@
 """vdprobe: duration + video codec of media files; fast, with an inode-keyed cache.
 Put vdprobe.py in ~/.config/ranger/plugins/. The plugins import it as ranger.plugins.vdprobe, then as plain vdprobe.
 
-CLI   vdprobe.py [ROOT | -] [-0] > dur.txt     lines "<ms>\\t<codec>\\t<path>", video files only
-        ROOT   walk it (pruning rules: "CLI scan policy" below)
+CLI   vdprobe.py [-v[v]] [-d SPEC] [-0] [--] [PATH | -]... > dur.txt     lines "<ms>\\t<codec>\\t<path>", video files only
+        PATH   any number of dirs (walked; pruning rules: "CLI scan policy" below) and/or files (taken as given,
+               scan policy does NOT apply: you named them).  Default ".".  Duplicates are listed once.
         -      read paths from stdin (newline separated, or NUL with -0)
+        -v     explain on stderr: targets, cache hit/miss, who parses what, why a file is deferred, slow-path
+               engines + timings.  -vv adds one line per probed / deferred / slow file.  stdout is unchanged.
+        -d SPEC  keep only files whose duration matches (inclusive, ms).  SPEC = [+-]N[..N]
+               N        equal: everything its least significant digit covers  (334s = 334000..334999 ms)
+               +N  N..  more:  >= N          -N  ..N  less: <= N          N..M  range: N .. M(+its digit)
+               N forms: 1500 (ms) | 13.013 (float = s) | 334s 2m 1h | 1m22s | 22s34ms | 1.5s (decimals scale the unit)
+               negative SPEC: write "-d -90s" (separate arg) or "-d-90s".  "--" ends options.
 lib   from ranger.plugins import vdprobe        (or: import vdprobe)
         lookup(path, st=None) -> (res, hit)      res = (ms, codec) | None; codec "" = audio only
         info / duration / codec                  thin wrappers around lookup
@@ -20,30 +28,6 @@ slow     one daemon-thread pool (_Pool) runs all three engines side by side:
          every answer is re-checked against a fresh stat before it is cached
 """
 
-# WARN: - `pymediainfo` gave the same codec names and durations within a few hundred ms on the three files I compared. It reports 3218 ms where native gives 3200 on `h264.flv`.
-#
-# - `onMetaData` duration is only a cross-check, accepted when it is within 5 s above the tail value, and a fallback when the tail isn't a clean tag chain.
-# - Codec comes from the first video tag, including the newer HEVC/AV1/VP9 header form.
-# - Anything it can't prove returns `False` and goes to the slow path: unknown codec ids, multitrack, bad tag types, header says video but none found, no usable duration.
-# - A truncated download reports the full metadata duration, same as `ffprobe`.
-# - I didn't bump `VERSION`, because that would drop your whole mediainfo table. Existing `.flv` rows from mediainfo stay valid.
-#
-# **Slow path**
-# - `_mi_ok` sends only paths without `[\x00-\x1f\x7f*?[]%\\]` or surrogates to mediainfo batches. Everything else goes per file to `pymediainfo`, then `ffprobe`.
-# - A mediainfo batch has a timeout and is killed if it freezes. Files it didn't answer, or that were never sent to it, are retried per file.
-# - One daemon-thread pool (`_Pool`) runs batches and per-file jobs together. Every answer is re-stat'ed before it is cached.
-# - The old serial `_mediainfo_batch` and the inline fallback in `_parallel` are kept as `## ALT` comments.
-# - Besides the slow path, I fixed a bug in the old mediainfo path: a relative scan root never matched mediainfo's output. It now sends absolute paths.
-# - `ffprobe` is called with `file:` and the absolute path so odd names aren't read as `pipe:`/`http:`. It skips cover art unless `ALL_VIDEO` is set.
-#
-# **Open risks**
-# - It is unverified which characters actually freeze mediainfo; `MI_BAD` is a deliberate superset, so a false "unsafe" only costs speed.
-# - Codec names for Screen Video, VP6 and the non-standard HEVC id are from memory; unknown ids fall back to mediainfo anyway.
-# - A hung `pymediainfo` call can't be killed, so that worker thread is lost for the session.
-# - Concurrent `MediaInfo.parse` calls are assumed thread-safe.
-# - `many()` still resolves slow files serially; I can route it through the pool if you want.
-# - A non-zero `ffprobe` exit isn't cached as "not media" (marked `## ALT` in `_ffprobe_one`).
-
 import json
 import marshal
 import math
@@ -54,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+from fractions import Fraction
 from importlib.util import find_spec
 from struct import Struct
 
@@ -85,8 +70,6 @@ SKIP_EXT = (".~1~", ".~2~", ".~3~", ".part", ".gif")  # never opened
 FB_MAGIC = (b"\x30\x26\xb2\x75", b"OggS", b"\x00\x00\x01\xba")
 
 # FLV (native parser)
-# Duration comes from the last 3 tags timestamps, found by walking back through each tag's trailing previous-tag-size field.
-# The first audio/video timestamp is subtracted so live-recorded files with an offset start are correct.
 FLV_TAGS = (
     256  # max tags walked from the head looking for the first video tag (+ onMetaData)
 )
@@ -139,6 +122,24 @@ MKV = {
     b"V_MPEGH/ISO/HEVC": "HEVC",
 }
 _fadvise = getattr(os, "posix_fadvise", None)
+
+
+# ── verbose ───────────────────────────────────────────────────────────────────
+VERBOSE = 0  # CLI -v / -vv; lib stays silent unless set
+
+
+def _vlog(level, msg):
+    if VERBOSE >= level:
+        print("vdprobe: " + msg, file=sys.stderr, flush=True)
+
+
+def _magic(path):
+    """first 12 bytes, for -vv explanations of deferrals"""
+    try:
+        with open(path, "rb") as f:
+            return f.read(12)
+    except OSError as e:
+        return repr(e)
 
 
 # ── parsers ───────────────────────────────────────────────────────────────────
@@ -678,6 +679,11 @@ def lookup(path, st=None):
         return r[2], True
     stats[1] += 1
     res = probe_path(path)
+    if VERBOSE > 1:
+        _vlog(
+            2,
+            f"probe {path}: {'native cannot tell, magic ' + repr(_magic(path)) if res is False else res}",
+        )
     if res is False:
         if _defer is not None:
             _defer.append((path, ino, mt, sz))
@@ -933,6 +939,10 @@ def resolve(paths, workers=WORKERS, stated=None):
         dt = time.perf_counter() - t
         k, i = i, j
         if workers > 1 and n - i >= PAR_MIN and dt / (j - k) > SLOW:
+            _vlog(
+                1,
+                f"resolve: {dt / (j - k) * 1e6:.0f}us/file > {SLOW * 1e6:.0f}us with {n - i} left (>= {PAR_MIN}) -> forking {workers} workers",
+            )
             out += _parallel(paths[i:], workers)
             break
     return out
@@ -960,6 +970,7 @@ FF_NAMES = {
     "flv1": "Sorenson Spark",
     "vp6f": "VP6",
     "vp6": "VP6",
+    "theora": "Theora",
 }  # ffprobe codec_name -> mediainfo Format; unknown -> upper-cased ffprobe name (EXTEND here)
 
 
@@ -1064,11 +1075,22 @@ def _ffprobe_one(path):
 
 def _slow_one(path):
     """per-file engines in order: pymediainfo -> ffprobe.  -> (ms, codec) | None | False (nobody could tell)"""
+    t = time.perf_counter()
     if _pymi_ok():
         r = _mediainfo_one(path)
-        if r is not False:
+        if r is not False and not (r and r[1] and not r[0]):
+            _vlog(2, f"pymediainfo {path}: {r}  {time.perf_counter() - t:.3f}s")
             return r
-    return _ffprobe_one(path)
+        # WHY: pymediainfo reports "video, duration unknown" as (0, codec) (seen: ogv); never cache a fake 0
+        _vlog(
+            2,
+            f"pymediainfo {path}: {'failed' if r is False else 'no duration'} -> ffprobe",
+        )
+    else:
+        _vlog(2, f"pymediainfo not importable -> ffprobe {path}")
+    r = _ffprobe_one(path)
+    _vlog(2, f"ffprobe {path}: {r}  {time.perf_counter() - t:.3f}s")
+    return r
 
 
 def _mi_batch(items):
@@ -1077,6 +1099,7 @@ def _mi_batch(items):
         os.path.abspath(it[0]): it[0] for it in items
     }  # CompleteName echoes the (absolute) arg
     out = {}
+    t = time.perf_counter()
     try:
         r = subprocess.run(
             ["mediainfo", "--ParseSpeed=0", "--Inform=" + FMT, "--", *meta],
@@ -1088,6 +1111,10 @@ def _mi_batch(items):
         print("vdprobe: mediainfo not found; per-file fallback", file=sys.stderr)
         return out
     except subprocess.TimeoutExpired:
+        _vlog(
+            1,
+            f"mediainfo batch of {len(meta)}: TIMEOUT after {time.perf_counter() - t:.1f}s, killed; files re-asked one by one",
+        )
         return out  # run() killed it; caller re-asks these one by one
     for l in r.stdout.splitlines():
         f = l.split(b"\t")
@@ -1096,6 +1123,10 @@ def _mi_batch(items):
             continue
         d, c = f[0].decode(), f[1].decode("utf-8", "surrogateescape")
         out[p] = (int(d), c) if d.isdigit() else ((0, c) if c else None)
+    _vlog(
+        1,
+        f"mediainfo batch: asked {len(meta)} answered {len(out)} rc={r.returncode} {time.perf_counter() - t:.2f}s",
+    )
     return out
 
 
@@ -1112,6 +1143,16 @@ def _resolve_deferred(items):
     pool = _get_pool()
     safe = [it for it in uniq.values() if _mi_ok(it[0])]
     unsafe = [it for it in uniq.values() if not _mi_ok(it[0])]
+    if VERBOSE:
+        _vlog(
+            1,
+            f"slow path: {len(uniq)} files -> {len(safe)} mediainfo-safe, {len(unsafe)} unsafe; pool {pool.n} threads",
+        )
+        for it in unsafe[: None if VERBOSE > 1 else 3]:
+            _vlog(
+                1,
+                f"  unsafe for mediainfo CLI (char {MI_BAD.search(it[0]).group()!r}): {it[0]}",
+            )
     step = max(
         25, min(MI_BATCH, -(-len(safe) // (pool.n * 4)))
     )  # keep every worker busy
@@ -1200,8 +1241,89 @@ def _resolve_deferred(items):
 #     return got
 
 
+# ── CLI args ──────────────────────────────────────────────────────────────────
+_DU = {"h": 3600000, "m": 60000, "s": 1000, "ms": 1}
+_D1 = re.compile(
+    r"(\d+)(?:\.(\d+))?(ms|h|m|s)?"
+)  # one number [+ unit]: 1500  13.013  334s  1.5m
+_DN = re.compile(
+    r"(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+)s)?(?:(\d+)ms)?"
+)  # compound: 1m22s  22s34ms
+_INF = 1 << 62
+
+
+def _dur_atom(t):
+    """'334s' | '1m22s' | '22s34ms' | '13.013' (s) | '1500' (ms) -> (lo, hi) ms covered by its last digit.
+    Fraction arithmetic: no float fuzz (13.013 must be exactly 13013 ms)."""
+    m = _D1.fullmatch(t)
+    if m:
+        whole, frac, u = m.groups()
+        unit = (
+            _DU[u] if u else (1 if frac is None else 1000)
+        )  # bare int = ms, bare float = s
+        fr = frac or ""
+        val = Fraction(int(whole + fr), 10 ** len(fr)) * unit
+        q = Fraction(unit, 10 ** len(fr))
+    else:
+        m = _DN.fullmatch(t)
+        if not m or not any(m.groups()):
+            raise ValueError(t)
+        pairs = [
+            (int(x), u) for x, u in zip(m.groups(), (3600000, 60000, 1000, 1)) if x
+        ]
+        val, q = sum(x * u for x, u in pairs), min(u for _, u in pairs)
+    lo = math.ceil(val)
+    return lo, max(lo, math.ceil(val + q) - 1)
+
+
+def parse_dur(spec):
+    """[+-]N[..N] | N.. | ..N -> inclusive (lo, hi) ms"""
+    t = spec.strip()
+    try:
+        if t[:1] in ("+", "-"):
+            lo, hi = _dur_atom(
+                t[1:]
+            )  # "+1..2" / "-1..2": ValueError (the dots don't parse as an atom)
+            return (lo, _INF) if t[0] == "+" else (0, hi)
+        if ".." in t:
+            x, y = t.split("..", 1)
+            return (_dur_atom(x)[0] if x else 0, _dur_atom(y)[1] if y else _INF)
+        return _dur_atom(t)
+    except ValueError, KeyError:
+        sys.exit(
+            f"vdprobe: bad -d {spec!r}; expected [+-]N[..N], N like 1500 | 13.013 | 334s | 1m22s | 22s34ms"
+        )
+
+
+def _args(argv):
+    nul, verbose, dur, targets = False, 0, None, []
+    it = iter(argv)
+    for a in it:
+        if a == "--":
+            targets.extend(it)
+        elif a == "-0":
+            nul = True
+        elif a == "-d" or (a.startswith("-d") and len(a) > 2):
+            v = a[2:] if len(a) > 2 else next(it, None)
+            if v is None:
+                sys.exit("vdprobe: -d needs a value")
+            dur = parse_dur(v)
+        elif re.fullmatch(r"-v+", a):
+            verbose += len(a) - 1
+        elif a in ("-h", "--help"):
+            print(__doc__.split("cache ")[0])
+            sys.exit(0)
+        elif a == "-" or not a.startswith("-"):
+            targets.append(a)
+        else:
+            sys.exit(
+                f"vdprobe: unknown option {a!r} (a path starting with '-' goes after --)"
+            )
+    return nul, verbose, dur, targets or ["."]
+
+
 def main(argv):
-    global FLUSH_EVERY, _defer
+    global FLUSH_EVERY, _defer, VERBOSE
     import gc
 
     gc.disable()
@@ -1209,29 +1331,81 @@ def main(argv):
     FLUSH_EVERY = 1 << 60  # one transaction at the end; workers never touch sqlite
     _media_store.flush_every = FLUSH_EVERY
     _dir_store.flush_every = FLUSH_EVERY
-    args = argv[1:]
-    nul = "-0" in args
-    args = [a for a in args if a != "-0"]
-    root = args[0] if args else "."
+    nul, VERBOSE, dur, targets = _args(argv[1:])
     sys.stdout.reconfigure(errors="surrogateescape")
     checkpoint()
     _defer = []
-    if root == "-":
-        paths = [p for p in sys.stdin.read().split("\0" if nul else "\n") if p]
-    else:
-        paths = scan(root)
+    _vlog(
+        1,
+        f"cache {_STORE_DB}; targets {targets}; -d {dur if dur else 'off'}; workers {WORKERS}",
+    )
+    paths = []
+    for tg in targets:
+        t = time.perf_counter()
+        if tg == "-":
+            got = [p for p in sys.stdin.read().split("\0" if nul else "\n") if p]
+            what = "stdin"
+        elif os.path.isdir(tg):
+            got = scan(tg)
+            what = "walked (scan policy applied)"
+        else:
+            got = [tg]
+            what = "file as given"
+        _vlog(
+            1,
+            f"target {tg!r}: {len(got)} paths, {what}, {time.perf_counter() - t:.2f}s",
+        )
+        paths += got
+    n0 = len(paths)
+    paths = list(dict.fromkeys(paths))  # same file via two targets: one line
+    _vlog(1, f"{n0} paths, {n0 - len(paths)} duplicates dropped")
+    t = time.perf_counter()
     stated = _prime(paths)
+    if VERBOSE:
+        reg = [s for s in stated if s is not None and s.st_mode & 0o170000 == 0o100000]
+        warm = sum(
+            1
+            for s in reg
+            if (r := _mem.get(s.st_ino)) and r[0] == s.st_mtime_ns and r[1] == s.st_size
+        )
+        _vlog(
+            1,
+            f"stat+cache load {time.perf_counter() - t:.2f}s: {len(paths) - len(reg)} missing/non-regular, "
+            f"{warm} cache hits, {len(reg) - warm} to probe",
+        )
+    t = time.perf_counter()
     out = resolve(paths, stated=stated)
+    _vlog(
+        1,
+        f"resolve {time.perf_counter() - t:.2f}s: native probes {stats[1]}, deferred to slow path {len(_defer)}",
+    )
     ndefer = len(_defer)
     by_path = {}
     for i, p in enumerate(paths):
         by_path.setdefault(p, []).append(i)
+    t = time.perf_counter()
     for p, r in _resolve_deferred(
         _defer
     ).items():  ## ALT: _mediainfo_batch(_defer) (serial)
         for i in by_path.get(p, ()):
             out[i] = r
-    lines = [f"{r[0]}\t{r[1]}\t{p}\n" for p, r in zip(paths, out) if r and r[1]]
+    if ndefer:
+        _vlog(1, f"slow path total {time.perf_counter() - t:.2f}s")
+    lines = []
+    for p, r in zip(paths, out):
+        if r and r[1]:
+            if dur and not dur[0] <= r[0] <= dur[1]:
+                continue
+            lines.append(f"{r[0]}\t{r[1]}\t{p}\n")
+    _vlog(
+        1,
+        f"output {len(lines)} of {sum(1 for r in out if r and r[1])} video files"
+        + (
+            f" after -d {dur[0]}..{dur[1] if dur[1] < _INF else 'inf'} ms"
+            if dur
+            else ""
+        ),
+    )
     sys.stdout.write("".join(lines))
     sys.stdout.flush()
     flush()
