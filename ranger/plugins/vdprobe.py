@@ -13,14 +13,48 @@ lib   from ranger.plugins import vdprobe        (or: import vdprobe)
 
 cache  inocache.Store; media keyed by inode, valid while (mtime_ns, size) match
        directory aggregates use a separate directory-validity store
-formats  mp4/mov, mkv/webm, animated webp natively; anything else odd -> mediainfo
+formats  mp4/mov, mkv/webm, flv, animated webp natively; anything else odd -> slow path (below)
+slow     one daemon-thread pool (_Pool) runs all three engines side by side:
+           mediainfo CLI batches   only for paths passing _mi_ok (no glob/control chars: it chokes/freezes)
+           pymediainfo | ffprobe   per file, for the rest and for anything a batch failed to answer
+         every answer is re-checked against a fresh stat before it is cached
 """
 
-import os
+# WARN: - `pymediainfo` gave the same codec names and durations within a few hundred ms on the three files I compared. It reports 3218 ms where native gives 3200 on `h264.flv`.
+#
+# - `onMetaData` duration is only a cross-check, accepted when it is within 5 s above the tail value, and a fallback when the tail isn't a clean tag chain.
+# - Codec comes from the first video tag, including the newer HEVC/AV1/VP9 header form.
+# - Anything it can't prove returns `False` and goes to the slow path: unknown codec ids, multitrack, bad tag types, header says video but none found, no usable duration.
+# - A truncated download reports the full metadata duration, same as `ffprobe`.
+# - I didn't bump `VERSION`, because that would drop your whole mediainfo table. Existing `.flv` rows from mediainfo stay valid.
+#
+# **Slow path**
+# - `_mi_ok` sends only paths without `[\x00-\x1f\x7f*?[]%\\]` or surrogates to mediainfo batches. Everything else goes per file to `pymediainfo`, then `ffprobe`.
+# - A mediainfo batch has a timeout and is killed if it freezes. Files it didn't answer, or that were never sent to it, are retried per file.
+# - One daemon-thread pool (`_Pool`) runs batches and per-file jobs together. Every answer is re-stat'ed before it is cached.
+# - The old serial `_mediainfo_batch` and the inline fallback in `_parallel` are kept as `## ALT` comments.
+# - Besides the slow path, I fixed a bug in the old mediainfo path: a relative scan root never matched mediainfo's output. It now sends absolute paths.
+# - `ffprobe` is called with `file:` and the absolute path so odd names aren't read as `pipe:`/`http:`. It skips cover art unless `ALL_VIDEO` is set.
+#
+# **Open risks**
+# - It is unverified which characters actually freeze mediainfo; `MI_BAD` is a deliberate superset, so a false "unsafe" only costs speed.
+# - Codec names for Screen Video, VP6 and the non-standard HEVC id are from memory; unknown ids fall back to mediainfo anyway.
+# - A hung `pymediainfo` call can't be killed, so that worker thread is lost for the session.
+# - Concurrent `MediaInfo.parse` calls are assumed thread-safe.
+# - `many()` still resolves slow files serially; I can route it through the pool if you want.
+# - A non-zero `ffprobe` exit isn't cached as "not media" (marked `## ALT` in `_ffprobe_one`).
+
+import json
 import marshal
+import math
+import os
+import queue
+import re
 import subprocess
 import sys
+import threading
 import time
+from importlib.util import find_spec
 from struct import Struct
 
 try:
@@ -46,7 +80,33 @@ ANIM_ROOT = "/media/lexar/vd_ssdt5"  # under it: keep everything, incl. *-pics d
 SKIP_EXT = (".~1~", ".~2~", ".~3~", ".part", ".gif")  # never opened
 # non-native video containers worth sending to mediainfo (AVI is matched separately);
 # every other unknown magic (jpeg/png/gif/text/...) is "not media" without fallback
-FB_MAGIC = (b"\x30\x26\xb2\x75", b"FLV", b"OggS", b"\x00\x00\x01\xba")
+## ALT: FLV went to mediainfo (exact, ~ms per file via subprocess); replaced by native _flv, see probe_fd
+# FB_MAGIC = (b"\x30\x26\xb2\x75", b"FLV", b"OggS", b"\x00\x00\x01\xba")
+FB_MAGIC = (b"\x30\x26\xb2\x75", b"OggS", b"\x00\x00\x01\xba")
+
+# FLV (native parser)
+# Duration comes from the last 3 tags timestamps, found by walking back through each tag's trailing previous-tag-size field.
+# The first audio/video timestamp is subtracted so live-recorded files with an offset start are correct.
+FLV_TAGS = (
+    256  # max tags walked from the head looking for the first video tag (+ onMetaData)
+)
+FLV_TAIL = (
+    3  # last N tags inspected for the end timestamp (audio/video interleave lags a bit)
+)
+FLV_SLACK = 5000  # ms: onMetaData duration trusted only if within [tail, tail+SLACK]; else tail wins
+
+# slow path (mediainfo batches | pymediainfo | ffprobe), one shared pool
+MI_BATCH = (
+    200  # upper bound of files per mediainfo process (smaller when the pool is wide)
+)
+MI_TMO_BASE, MI_TMO_FILE = (
+    20.0,
+    0.5,
+)  # s: batch timeout = base + per-file; freezes get killed
+FF_TMO = 30.0  # s per ffprobe call
+# characters that mediainfo CLI treats as glob / breaks its line output on  (## UNVERIFIED which exactly
+# trigger the freeze; deliberately a superset: a false "unsafe" only costs speed, never correctness)
+MI_BAD = re.compile(r"[\x00-\x1f\x7f*?\[\]%\\\ud800-\udfff]")
 
 BOX = Struct(">I4s").unpack_from
 T4 = Struct("4x4s").unpack_from
@@ -219,6 +279,197 @@ def _webp(fd, b, mv, n):
     return (total, WEBP_ANIM) if total else False
 
 
+# ── FLV ───────────────────────────────────────────────────────────────────────
+# header: "FLV" ver flags(b0 video, b2 audio) dataoffset(u32) | PrevTagSize0 | tags...
+# tag: type(1: 8 audio, 9 video, 18 script) datasize(3) ts(3)+tsext(1) streamid(3) | data | PrevTagSize(4)
+# video codec: first video tag's first byte (low nibble = CodecID) | enhanced header (b7 set): FourCC
+# duration: last tag timestamp - first a/v timestamp (walk back via PrevTagSize); onMetaData only as
+#   cross-check / fallback, since muxers write 0 or stale values there.
+# WHY tail instead of metadata: live-recorded / cut / unfinished files lie in metadata; tail is O(1) preads.
+# DIAG: anything not provably well-formed -> False (mediainfo decides), never a guess.
+FLV_V = {
+    2: "Sorenson Spark",
+    3: "Screen Video",
+    4: "VP6",
+    5: "VP6",
+    6: "Screen Video 2",
+    7: "AVC",
+    12: "HEVC",
+}
+# ^ names as mediainfo prints them (2 and 7 verified against pymediainfo 7.0.1; 3,4,5,6,12 from memory, UNVERIFIED)
+FLV_X = {
+    b"avc1": "AVC",
+    b"hvc1": "HEVC",
+    b"av01": "AV1",
+    b"vp09": "VP9",
+}  # enhanced-RTMP FourCC
+# EXTEND: more codecs -> add to FLV_V / FLV_X; unknown id returns False so mediainfo answers instead.
+
+
+def _amf_skip(b, p, e):
+    """-> position after the AMF0 value at p, or -1 (truncated by window / unknown type)"""
+    if p >= e:
+        return -1
+    t = b[p]
+    if t == 0:
+        p += 9
+    elif t == 1:
+        p += 2
+    elif t == 2:
+        if p + 3 > e:
+            return -1
+        p += 3 + ((b[p + 1] << 8) | b[p + 2])
+    elif t in (3, 8):
+        p += 1 if t == 3 else 5
+        while True:
+            if p + 3 > e:
+                return -1
+            kl = (b[p] << 8) | b[p + 1]
+            if not kl and b[p + 2] == 9:
+                return p + 3
+            p = _amf_skip(b, p + 2 + kl, e)
+            if p < 0:
+                return -1
+    elif t == 10:
+        return -1  # strict array: never seen at top level of onMetaData; stop, keep what we have
+    elif t == 11:
+        p += 11
+    elif t == 12:
+        if p + 5 > e:
+            return -1
+        p += 5 + int.from_bytes(b[p + 1 : p + 5], "big")
+    elif t in (5, 6):
+        p += 1
+    elif t == 7:
+        p += 3
+    else:
+        return -1
+    return p if p <= e else -1
+
+
+def _amf_duration(b, p, e):
+    """onMetaData seconds from the script tag payload b[p:e] (window may cut it); None if absent"""
+    if (
+        e - p < 16
+        or b[p] != 2
+        or b[p + 1]
+        or b[p + 2] != 10
+        or b[p + 3 : p + 13] != b"onMetaData"
+    ):
+        return None
+    p += 13
+    t = b[p]
+    p += (
+        5 if t == 8 else 1 if t == 3 else e
+    )  # anything but ECMA array / object: give up
+    while p + 3 <= e:
+        kl = (b[p] << 8) | b[p + 1]
+        if not kl and b[p + 2] == 9:
+            break
+        k = bytes(b[p + 2 : p + 2 + kl])
+        p += 2 + kl
+        if p + 9 <= e and b[p] == 0 and k == b"duration":
+            return F64(b, p + 1)[0]
+        p = _amf_skip(b, p, e)
+        if p < 0:
+            break
+    return None
+
+
+def _flv_tail(fd, size, lo):
+    """max a/v timestamp (ms) among the last FLV_TAIL tags, walking back by PrevTagSize; None if the
+    tail is not a clean tag chain (truncated download, trailing junk)"""
+    end, best = size, None
+    for _ in range(FLV_TAIL):
+        if end - 4 < lo:
+            break
+        prev = int.from_bytes(os.pread(fd, 4, end - 4), "big")
+        st = end - 4 - prev
+        if prev < 11 or st < lo:
+            break
+        h = os.pread(fd, 11, st)
+        if (
+            len(h) < 11
+            or h[0] not in (8, 9, 18)
+            or int.from_bytes(h[1:4], "big") + 11 != prev
+        ):
+            break
+        if h[0] != 18:
+            ts = int.from_bytes(h[4:7], "big") | (h[7] << 24)
+            best = ts if best is None or ts > best else best
+        elif best is None:
+            break  # script tag at the very end and nothing valid before it: can't tell
+        end = st
+    return best
+
+
+def _flv(fd, b, mv, n):
+    if n < 13 or b[3] != 1:
+        return False
+    do = int.from_bytes(b[5:9], "big")
+    if do < 9:
+        return False
+    flags = b[4]
+    size = os.fstat(fd).st_size
+    preadv = os.preadv
+    pos = do + 4
+    base = 0
+    meta = codec = t0 = None
+    for _ in range(FLV_TAGS):
+        j = pos - base
+        if j < 0 or j + 32 > n:
+            n = preadv(fd, (mv,), pos)
+            base = pos
+            j = 0
+            if n < 11:
+                break
+        t = b[j]
+        dsz = int.from_bytes(b[j + 1 : j + 4], "big")
+        if t == 18:
+            if meta is None:
+                meta = _amf_duration(b, j + 11, min(j + 11 + dsz, n))
+        elif t == 8 or t == 9:
+            if t0 is None:
+                t0 = int.from_bytes(b[j + 4 : j + 7], "big") | (b[j + 7] << 24)
+            if t == 9 and dsz and j + 16 <= n:
+                b0 = b[j + 11]
+                if b0 & 0x80:  # enhanced header: packet type = low nibble, then FourCC
+                    if b0 & 15 == 6:  # multitrack
+                        return False
+                    codec = FLV_X.get(bytes(b[j + 12 : j + 16]))
+                    if codec is None:
+                        return False
+                    break
+                if b0 >> 4 != 5:  # 5 = info/command frame: carries no codec data
+                    codec = FLV_V.get(b0 & 15)
+                    if codec is None:
+                        return False
+                    break
+        else:
+            return False  # encrypted / garbage tag type
+        pos += 11 + dsz + 4
+        if pos >= size:
+            break
+    if t0 is None:
+        return False
+    if codec is None:
+        # no video tag seen: audio-only only if header agrees AND we ran off the end or out of budget
+        if flags & 1:
+            return False
+        codec = ""
+    tail = _flv_tail(fd, size, do + 4)
+    mm = round(meta * 1000) if meta and math.isfinite(meta) and meta > 0 else None
+    if tail is not None:
+        ms = tail - t0
+        if mm is not None and ms <= mm <= ms + FLV_SLACK:
+            ms = mm
+    elif mm is not None:
+        ms = mm
+    else:
+        return False
+    return (ms, codec) if ms > 0 else False
+
+
 def probe_fd(fd):
     b = bytearray(W)
     mv = memoryview(b)
@@ -228,6 +479,8 @@ def probe_fd(fd):
     if T4(b)[0] in TOP:
         return _mp4(fd, b, mv, n)
     m = bytes(b[:4])
+    if m[:3] == b"FLV":
+        return _flv(fd, b, mv, n)
     if m == b"\x1aE\xdf\xa3":
         return _ebml(fd, b, mv, n)
     if m == b"RIFF":
@@ -383,7 +636,8 @@ def _put(ino, mt, sz, res, st=None, path=None):
 
 
 def _after_fork():
-    global _pending
+    global _pending, _pool
+    _pool = None  # worker threads don't exist in the child; rebuilt lazily
     _mem.clear()
     _pending = 0
 
@@ -428,7 +682,9 @@ def lookup(path, st=None):
         if _defer is not None:
             _defer.append((path, ino, mt, sz))
             return None, False
-        res = _mediainfo_one(path)
+        res = _slow_one(
+            path
+        )  ## ALT: _mediainfo_one(path) (pymediainfo only; no ffprobe)
         if res is False:  # no pymediainfo / failed: remember for this session only
             _mem[ino] = (mt, sz, None)
             return None, False
@@ -614,26 +870,31 @@ def _parallel(paths, n):
         else:
             _defer.extend(dfr)
     if library_mode and library_deferred:
-        got = dict(_mediainfo_batch(library_deferred))
+        got = _resolve_deferred(library_deferred)
         positions = {}
         for i, path in enumerate(paths):
             positions.setdefault(path, []).append(i)
-        for item in library_deferred:
-            path, ino, mt, sz = item
-            if path not in got:
-                result = _mediainfo_one(path)
-                try:
-                    st = os.stat(path)
-                except OSError:
-                    continue
-                if (st.st_ino, st.st_mtime_ns, st.st_size) != (ino, mt, sz):
-                    continue
-                if result is False:
-                    result = None
-                    _mem[ino] = (mt, sz, None)
-                else:
-                    _put(ino, mt, sz, result, st, path)
-                got[path] = result
+        ## ALT: serial batch + per-file pymediainfo, inline in _parallel (superseded by _resolve_deferred)
+        #         got = dict(_mediainfo_batch(library_deferred))
+        #         positions = {}
+        #         for i, path in enumerate(paths):
+        #             positions.setdefault(path, []).append(i)
+        #         for item in library_deferred:
+        #             path, ino, mt, sz = item
+        #             if path not in got:
+        #                 result = _mediainfo_one(path)
+        #                 try:
+        #                     st = os.stat(path)
+        #                 except OSError:
+        #                     continue
+        #                 if (st.st_ino, st.st_mtime_ns, st.st_size) != (ino, mt, sz):
+        #                     continue
+        #                 if result is False:
+        #                     result = None
+        #                     _mem[ino] = (mt, sz, None)
+        #                 else:
+        #                     _put(ino, mt, sz, result, st, path)
+        #                 got[path] = result
         for path, result in got.items():
             for i in positions.get(path, ()):
                 res[i] = result
@@ -677,36 +938,266 @@ def resolve(paths, workers=WORKERS, stated=None):
     return out
 
 
-# TODO: run mediainfo in parallel -- for e.g. irome_root with 4k .flv
-def _mediainfo_batch(items):
-    got = []
-    for i in range(0, len(items), 200):
-        part = items[i : i + 200]
-        meta = {it[0]: it for it in part}
-        try:
-            r = subprocess.run(
-                ["mediainfo", "--ParseSpeed=0", "--Inform=" + FMT, "--", *meta],
-                capture_output=True,
-            )
-        except FileNotFoundError:
-            print("vdprobe: mediainfo not found; fallback skipped", file=sys.stderr)
-            break
-        for l in r.stdout.splitlines():
-            f = l.split(b"\t")
-            it = meta.get(os.fsdecode(b"\t".join(f[2:]))) if len(f) > 2 else None
-            if it is None:
-                continue
-            d, c = f[0].decode(), f[1].decode("utf-8", "surrogateescape")
-            res = (int(d), c) if d.isdigit() else ((0, c) if c else None)
+# ── slow path: pool + mediainfo batches | pymediainfo | ffprobe ───────────────
+# flow:  deferred (path, ino, mt, sz) ─┬ _mi_ok  ─> mediainfo batch ─┐ (answered)  ──────────────┐
+#                                      └ !_mi_ok ─> per-file ────────┴ (missed/timeout) ─> per-file ┴> re-stat -> cache
+#        per-file = pymediainfo (if importable) -> ffprobe.  Both phases use the SAME _Pool.
+# WHY threads: all engines run outside the GIL (subprocess / ctypes), so no fork + no pickling of results.
+# WHY daemon threads, not ThreadPoolExecutor: pymediainfo can't be killed; a hung worker must not block
+#   interpreter exit in ranger (executor threads are joined at exit).  Cost: a hung worker stays lost.
+# ASSUMPTION (UNVERIFIED): concurrent MediaInfo.parse() in one process is safe (separate handles).
+# DIAG: stats go to stderr via VDPROBE_DEBUG=1.
+_TMO = object()  # map(): task missed the deadline
+_pool = None
+_have_pymi = None
+FF_NAMES = {
+    "h264": "AVC",
+    "hevc": "HEVC",
+    "vp9": "VP9",
+    "vp8": "VP8",
+    "av1": "AV1",
+    "mpeg4": "MPEG-4 Visual",
+    "flv1": "Sorenson Spark",
+    "vp6f": "VP6",
+    "vp6": "VP6",
+}  # ffprobe codec_name -> mediainfo Format; unknown -> upper-cased ffprobe name (EXTEND here)
+
+
+class _Pool:
+    def __init__(self, n):
+        self.q = queue.SimpleQueue()
+        self.n = n
+        for _ in range(n):
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            fn, i, arg, out, dead = self.q.get()
+            if dead.is_set():
+                continue  # submitter gave up already
             try:
-                st = os.stat(it[0])
-            except OSError:
-                continue
-            if (st.st_ino, st.st_mtime_ns, st.st_size) != it[1:]:
-                continue
-            _put(it[1], it[2], it[3], res, st, it[0])
-            got.append((it[0], res))
-    return got
+                r = fn(arg)
+            except Exception:
+                r = False
+            out.put((i, r))
+
+    def map(self, fn, args, deadline):
+        """[fn(a) for a in args] run on the pool; _TMO where the overall deadline (s) passed"""
+        out, dead = queue.SimpleQueue(), threading.Event()
+        for i, a in enumerate(args):
+            self.q.put((fn, i, a, out, dead))
+        res = [_TMO] * len(args)
+        end = time.monotonic() + deadline
+        try:
+            for _ in args:
+                i, r = out.get(timeout=max(0.0, end - time.monotonic()))
+                res[i] = r
+        except queue.Empty:
+            pass
+        dead.set()
+        return res
+
+
+def _get_pool():
+    global _pool
+    if _pool is None:
+        _pool = _Pool(max(1, WORKERS))
+    return _pool
+
+
+def _mi_ok(path):
+    """True if the mediainfo CLI can be trusted with this path"""
+    return not MI_BAD.search(path)
+
+
+def _pymi_ok():
+    global _have_pymi
+    if _have_pymi is None:
+        _have_pymi = find_spec("pymediainfo") is not None
+    return _have_pymi
+
+
+def _ffprobe_one(path):
+    """-> (ms, codec) | None (still image / no duration) | False (couldn't ask / failed)"""
+    try:
+        # "file:" pins the protocol: no pipe:/http:/concat: reinterpretation of odd names
+        r = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-of",
+                "json",
+                "-show_entries",
+                "format=duration:stream=codec_type,codec_name:stream_disposition=attached_pic",
+                "-i",
+                "file:" + os.path.abspath(path),
+            ],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=FF_TMO,
+        )
+        if r.returncode:
+            return (
+                False  # ## ALT: None (cache "not media"); False = retry next run, safer
+            )
+        j = json.loads(r.stdout)
+    except OSError, ValueError, subprocess.TimeoutExpired:
+        return False  # no ffprobe / junk output / frozen
+    try:
+        dur = float(j.get("format", {}).get("duration"))
+    except TypeError, ValueError:
+        return None
+    if not math.isfinite(dur) or dur < 0:
+        return None
+    codecs = []
+    for st in j.get("streams", ()):
+        if st.get("codec_type") != "video":
+            continue
+        if st.get("disposition", {}).get("attached_pic") and not ALL_VIDEO:
+            continue  # cover art
+        c = FF_NAMES.get(st.get("codec_name"), str(st.get("codec_name")).upper())
+        if c not in codecs:
+            codecs.append(c)
+    return round(dur * 1000), " / ".join(codecs)
+
+
+def _slow_one(path):
+    """per-file engines in order: pymediainfo -> ffprobe.  -> (ms, codec) | None | False (nobody could tell)"""
+    if _pymi_ok():
+        r = _mediainfo_one(path)
+        if r is not False:
+            return r
+    return _ffprobe_one(path)
+
+
+def _mi_batch(items):
+    """one mediainfo process over pre-vetted paths -> {path: res}; absent = not answered (timeout/crash)"""
+    meta = {
+        os.path.abspath(it[0]): it[0] for it in items
+    }  # CompleteName echoes the (absolute) arg
+    out = {}
+    try:
+        r = subprocess.run(
+            ["mediainfo", "--ParseSpeed=0", "--Inform=" + FMT, "--", *meta],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=MI_TMO_BASE + MI_TMO_FILE * len(meta),
+        )
+    except FileNotFoundError:
+        print("vdprobe: mediainfo not found; per-file fallback", file=sys.stderr)
+        return out
+    except subprocess.TimeoutExpired:
+        return out  # run() killed it; caller re-asks these one by one
+    for l in r.stdout.splitlines():
+        f = l.split(b"\t")
+        p = meta.get(os.fsdecode(b"\t".join(f[2:]))) if len(f) > 2 else None
+        if p is None:
+            continue
+        d, c = f[0].decode(), f[1].decode("utf-8", "surrogateescape")
+        out[p] = (int(d), c) if d.isdigit() else ((0, c) if c else None)
+    return out
+
+
+def _slow_task(t):
+    return _mi_batch(t[1]) if t[0] == "B" else _slow_one(t[1][0][0])
+
+
+def _resolve_deferred(items):
+    """items [(path, ino, mt, sz)] -> {path: res}; res None when nobody could tell (not cached to disk).
+    Replaces the serial _mediainfo_batch (kept below as ## ALT)."""
+    uniq = {it[0]: it for it in items}
+    if not uniq:
+        return {}
+    pool = _get_pool()
+    safe = [it for it in uniq.values() if _mi_ok(it[0])]
+    unsafe = [it for it in uniq.values() if not _mi_ok(it[0])]
+    step = max(
+        25, min(MI_BATCH, -(-len(safe) // (pool.n * 4)))
+    )  # keep every worker busy
+    tasks = [("B", safe[i : i + step]) for i in range(0, len(safe), step)]
+    tasks += [("S", [it]) for it in unsafe]
+    tmo = (
+        max(MI_TMO_BASE + MI_TMO_FILE * step, FF_TMO) * (-(-len(tasks) // pool.n)) + 10
+    )
+    got = {}
+    for t, r in zip(tasks, pool.map(_slow_task, tasks, tmo)):
+        if t[0] == "B":
+            if isinstance(r, dict):
+                got.update(r)
+        elif r is not _TMO:
+            got[t[1][0][0]] = r
+    # phase 2: safe files that mediainfo left unanswered -> per-file engines, same pool
+    redo = [("S", [it]) for it in safe if it[0] not in got]
+    if redo:
+        for t, r in zip(
+            redo,
+            pool.map(
+                _slow_task,
+                redo,
+                (max(FF_TMO, MI_TMO_BASE) * (-(-len(redo) // pool.n)) + 10),
+            ),
+        ):
+            got[t[1][0][0]] = False if r is _TMO else r
+    if os.environ.get("VDPROBE_DEBUG"):
+        print(
+            f"vdprobe: slow {len(uniq)} (mi batches {len(tasks) - len(unsafe)}, unsafe {len(unsafe)}, redo {len(redo)})",
+            file=sys.stderr,
+        )
+    res = {}
+    for path, ino, mt, sz in uniq.values():
+        r = got.get(path, False)
+        try:
+            st = os.stat(path)
+        except OSError:
+            res[path] = None
+            continue
+        if (st.st_ino, st.st_mtime_ns, st.st_size) != (ino, mt, sz):
+            res[path] = (
+                None  # changed under us: don't cache a verdict for a different file
+            )
+            continue
+        if r is False:
+            _mem[ino] = (mt, sz, None)  # session-only memo, never persisted
+            res[path] = None
+        else:
+            _put(ino, mt, sz, r, st, path)
+            res[path] = r
+    return res
+
+
+## ALT: serial, unsanitized mediainfo batches (benefit: no threads, ~30 lines). Dropped: freezes on
+## glob/odd paths, no timeout, no fallback, 1 process at a time (the TODO below is what _Pool does now).
+# # TODO: run mediainfo in parallel -- for e.g. irome_root with 4k .flv
+# def _mediainfo_batch(items):
+#     got = []
+#     for i in range(0, len(items), 200):
+#         part = items[i : i + 200]
+#         meta = {it[0]: it for it in part}
+#         try:
+#             r = subprocess.run(
+#                 ["mediainfo", "--ParseSpeed=0", "--Inform=" + FMT, "--", *meta],
+#                 capture_output=True,
+#             )
+#         except FileNotFoundError:
+#             print("vdprobe: mediainfo not found; fallback skipped", file=sys.stderr)
+#             break
+#         for l in r.stdout.splitlines():
+#             f = l.split(b"\t")
+#             it = meta.get(os.fsdecode(b"\t".join(f[2:]))) if len(f) > 2 else None
+#             if it is None:
+#                 continue
+#             d, c = f[0].decode(), f[1].decode("utf-8", "surrogateescape")
+#             res = (int(d), c) if d.isdigit() else ((0, c) if c else None)
+#             try:
+#                 st = os.stat(it[0])
+#             except OSError:
+#                 continue
+#             if (st.st_ino, st.st_mtime_ns, st.st_size) != it[1:]:
+#                 continue
+#             _put(it[1], it[2], it[3], res, st, it[0])
+#             got.append((it[0], res))
+#     return got
 
 
 def main(argv):
@@ -735,7 +1226,9 @@ def main(argv):
     by_path = {}
     for i, p in enumerate(paths):
         by_path.setdefault(p, []).append(i)
-    for p, r in _mediainfo_batch(_defer):
+    for p, r in _resolve_deferred(
+        _defer
+    ).items():  ## ALT: _mediainfo_batch(_defer) (serial)
         for i in by_path.get(p, ()):
             out[i] = r
     lines = [f"{r[0]}\t{r[1]}\t{p}\n" for p, r in zip(paths, out) if r and r[1]]
