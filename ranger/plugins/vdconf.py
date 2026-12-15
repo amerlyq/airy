@@ -48,7 +48,16 @@ DELETE_SCANS_DIRS = True  # :delete also looks for links into directories being 
 # Pictures live in "<dnum>" or "<dnum>-*" dirs directly under a parent named like one of these
 # (the first "*" is the date prefix). Those dirs are never listed; for a needle "<dnum>-<idx>"
 # the files "<dnum>-<idx>.<ext>" with 0..PICS_ZEROES zeroes before <idx> are probed instead.
-PICS_PARENTS = ("*-*-pics", "*-*-pics-*")
+# CHG(gallery kinds): pics | apics | manga | cos (vdserver GALLERY_KINDS / dl-pics), each plain and with an artist suffix. Same kinds as vdserver.is_gallery_dir.
+#   RISK: "*-*-<kind>" also matches sorter dirs like '<date>-ph-<artist>-cos'; harmless unless such a dir holds '<dnum>' subdirs. manga is shared with the sorter kind "manga":
+#   drop the two manga patterns to treat manga dirs as normal dirs again.
+# ## ALT: PICS_PARENTS = ("*-*-pics", "*-*-pics-*")
+PICS_PARENTS = (
+    "*-*-pics", "*-*-pics-*",
+    "*-*-apics", "*-*-apics-*",
+    "*-*-manga", "*-*-manga-*",
+    "*-*-cos", "*-*-cos-*",
+)
 PICS_EXTS = ("mp4", "webp", "gif")
 PICS_ZEROES = 3
 

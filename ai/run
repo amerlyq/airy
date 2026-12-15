@@ -208,8 +208,8 @@ in aic)
   # codex --dangerously-bypass-approvals-and-sandbox
   set -- codex "$@"
   rargs+=(
-    --mount=type=bind,"src=/cache/irome_db,dst=/cache/irome_db,ro=true,bind-propagation=rslave"
-    --mount=type=bind,"src=/media/pro/vd,dst=/media/pro/vd,ro=true,bind-propagation=rslave"
+    # --mount=type=bind,"src=/cache/irome_db,dst=/cache/irome_db,ro=true,bind-propagation=rslave"
+    # --mount=type=bind,"src=/media/pro/vd,dst=/media/pro/vd,ro=true,bind-propagation=rslave"
 
     --mount=type=bind,"src=/usr/lib/python3.14/site-packages/ranger,dst=/usr/lib/python3.14/site-packages/ranger,ro=true"
   )

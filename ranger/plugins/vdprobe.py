@@ -63,6 +63,10 @@ FMT = "General;%Duration%\t%Video_Format_List%\t%CompleteName%\\n"
 # CLI scan policy (yours)
 ANIM_ROOT = "/media/lexar/vd_ssdt5"  # under it: keep everything, incl. *-pics dirs
 SKIP_EXT = (".~1~", ".~2~", ".~3~", ".part", ".gif")  # never opened
+# ADD(gallery kinds): kept in sync with vdserver.py GALLERY_KINDS / dl-pics. DIAG: gallery dir still scanned => no date prefix / unknown kind.
+#   RISK(manga): '<date>-manga-<artist>' is shared with the sorter kind "manga": its files are skipped too; drop "manga" to scan them.
+_GALLERY_KINDS = ("pics", "apics", "manga", "cos")
+_GALLERY_RX = re.compile(r"^\d{4}([-._]?)\d{2}\1\d{2}-(?:" + "|".join(_GALLERY_KINDS) + r")(?:-.+)?$", re.I)
 # non-native video containers worth sending to mediainfo (AVI is matched separately);
 # every other unknown magic (jpeg/png/gif/text/...) is "not media" without fallback
 ## ALT: FLV went to mediainfo (exact, ~ms per file via subprocess); replaced by native _flv, see probe_fd
@@ -794,7 +798,9 @@ def _level(t, out, subs):
                     if e.is_dir(follow_symlinks=False):
                         ak = ad + "/" + name
                         k = keep or "-anim" in name or ak == ANIM_ROOT
-                        if not k and (name.endswith("-pics") or "-pics-" in name):
+                        # CHG(gallery kinds): + '<date>-<kind>[-<artist>]' for kind in pics|apics|manga|cos (same rule as vdserver.is_gallery_dir); the loose pics test stays.
+                        # ## ALT: if not k and (name.endswith("-pics") or "-pics-" in name):
+                        if not k and (name.endswith("-pics") or "-pics-" in name or _GALLERY_RX.match(name)):
                             continue  # whole subtree: only webp/gif
                         subs.append((e.path, ak, k))
                     elif name.endswith(SKIP_EXT) or (
