@@ -96,3 +96,32 @@ class XPermLinemode(LinemodeBase):
 
     def infostring(self, f: FileSystemObject, metadata: object) -> str:
         return f.get_permission_string()
+
+
+# SEE:
+@ranger.api.register_linemode
+class BTimeXrefLinemode(LinemodeBase):
+    name = "bxref"
+
+    # FIXME: replace by "r.vim-xtref"
+    def to_z85(self, ts: float) -> str:
+        from subprocess import CalledProcessError, run
+
+        try:
+            bts = int(ts).to_bytes(4, byteorder="big")
+            z85ts = run(["basenc", "--z85"], input=bts, check=True, capture_output=True)
+            z85ts = z85ts.stdout.strip().decode("utf-8")[::-1]
+        except (CalledProcessError, IndexError):
+            raise NotImplementedError
+        return z85ts
+
+    def filetitle(self, f: FileSystemObject, metadata: object) -> str:
+        return f.relative_path
+
+    def infostring(self, f: FileSystemObject, metadata: object) -> str:
+        # BUG: .st_birthtime is still not available on Linux for Python libs
+        #   FROM: https://www.manongdao.com/q-2465.html
+        # FAIL: on ext4 birth ~=~ change time, and "modify" is much older
+        #   !! because vim always creates new files on write !!
+        # return '⌇' + self.to_z85(f.stat.st_birthtime)
+        return "⌇" + self.to_z85(f.stat.st_mtime)

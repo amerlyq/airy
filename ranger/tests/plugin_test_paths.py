@@ -12,8 +12,14 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGINS = os.path.join(os.path.dirname(HERE), "plugins")
-if not os.path.isfile(os.path.join(PLUGINS, "vdsym.py")):
-    sys.exit(f"plugins/vdsym.py not found in {PLUGINS}")
+for _package in ("cmds", "vdlinks", "vdmedia"):
+    if not os.path.isfile(os.path.join(PLUGINS, _package, "__init__.py")):
+        sys.exit(f"plugins/{_package}/__init__.py not found in {PLUGINS}")
+if not os.path.isfile(os.path.join(PLUGINS, "_ranger_support.py")):
+    sys.exit(f"plugins/_ranger_support.py not found in {PLUGINS}")
+for _module in ("linemodes.py", "sorting.py", "xattr.py"):
+    if not os.path.isfile(os.path.join(PLUGINS, _module)):
+        sys.exit(f"plugins/{_module} not found in {PLUGINS}")
 sys.path[:0] = [HERE, os.path.dirname(HERE)]
 
 # moves.log / recovery files go to a throw-away XDG_STATE_HOME, never to ~/.local/state

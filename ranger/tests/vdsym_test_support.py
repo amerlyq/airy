@@ -8,13 +8,13 @@ import types
 from os import path as fs
 
 import ranger
-from plugins import vdsym as M
 from plugins import pasteflow
-from plugins import vdguard
-from plugins import vddangling
-from plugins import vdconf
-from plugins import vdutil
 from plugins import rhooks
+from plugins.vdlinks import dangling as vddangling
+from plugins.vdlinks import guard as vdguard
+from plugins.vdlinks import symlink as M
+from plugins.vdlinks import util as vdutil
+from plugins.vdlinks import vdconf
 from ranger.core.actions import Actions
 from ranger.core.shared import FileManagerAware, SettingsAware
 from ranger.core.tab import Tab

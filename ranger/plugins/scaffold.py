@@ -20,23 +20,16 @@ import ranger.gui.context
 import ranger.gui.widgets.browsercolumn
 from ranger.api.commands import Command
 from ranger.container.directory import Directory
+from fmops.scaffold import add_paths, load_path_lists, remove_paths
 
 TARGET_PATH = os.path.expanduser("~/.local/share/ranger/scaffolds")
 TARGET_PATH2 = os.path.expanduser("~/.local/share/ranger/scaffolds2")
 
 
 def set_scaffold_paths():
-    os.makedirs(os.path.dirname(TARGET_PATH), exist_ok=True)
-    if not os.path.exists(TARGET_PATH):
-        open(TARGET_PATH, "w").close()
-    if not os.path.exists(TARGET_PATH2):
-        open(TARGET_PATH2, "w").close()
-    ranger.scaffold_paths = [
-        line.rstrip("\n") for line in open(TARGET_PATH).readlines()
-    ]
-    ranger.scaffold_paths2 = [
-        line.rstrip("\n") for line in open(TARGET_PATH2).readlines()
-    ]
+    ranger.scaffold_paths, ranger.scaffold_paths2 = load_path_lists(
+        TARGET_PATH, TARGET_PATH2
+    )
 
 
 set_scaffold_paths()
@@ -75,41 +68,15 @@ class scaffold_add(Command):
         else:
             path = TARGET_PATH
 
-        f = open(path, "r")
-        files = f.read().rstrip("\n").split("\n")
-        f.close()
-
-        f = None
-
-        for file in self.fm.thistab.get_selection():
-            if file.path not in files:
-                if not f:
-                    f = open(path, "a")
-                f.write(file.path)
-                f.write("\n")
-
-        if f is not None:
-            f.close()
-
+        add_paths(path, (file.path for file in self.fm.thistab.get_selection()))
         set_scaffold_paths()
 
 
 class scaffold_remove(Command):
     def execute(self):
-        for path in (TARGET_PATH, TARGET_PATH2):
-            f = open(path, "r")
-            files = f.read().rstrip("\n").split("\n")
-            f.close()
-
-            new_files = list(files)
-            for file in self.fm.thistab.get_selection():
-                while file.path in new_files:
-                    new_files.remove(file.path)
-
-            if len(new_files) != len(files):
-                f = open(path, "w")
-                f.write("\n".join(new_files) + "\n")
-                f.close()
+        paths = (file.path for file in self.fm.thistab.get_selection())
+        # The store consumes removals more than once for the two ordered lists.
+        remove_paths((TARGET_PATH, TARGET_PATH2), tuple(paths))
         set_scaffold_paths()
 
 

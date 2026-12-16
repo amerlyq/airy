@@ -17,6 +17,7 @@ from ranger.gui import color as ranger_color
 from ranger.gui import colorscheme as ranger_colorscheme
 from ranger.gui import ui as ranger_ui
 from ranger.gui.widgets import browsercolumn
+from fmops.paste import directory_signature as _signature
 
 try:
     from plugins import pasteflow, rhooks
@@ -103,21 +104,6 @@ def _blend_color(orig):
         return fg, blended_bg, attr
 
     return get
-
-
-def _signature(directory: str) -> dict[str, tuple[int, int, int]]:
-    try:
-        with os.scandir(directory) as entries:
-            result = {}
-            for entry in entries:
-                try:
-                    stat = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                result[entry.name] = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-            return result
-    except OSError:
-        return {}
 
 
 def _queue(directory: str, names) -> None:

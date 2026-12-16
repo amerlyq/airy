@@ -1,6 +1,7 @@
 import os
 
 import ranger.api
+from fmops.navigation import parse_path_aliases
 from ranger.core.fm import FM
 
 old_hook_init = ranger.api.hook_init
@@ -23,21 +24,20 @@ def get_colorscheme(fm: FM) -> str:
 
 def aura_pathes(fm: FM) -> None:
     ## Generate key bindings for fast directory jumping
-    # fpathes = os.path.expanduser("~/.config/airy/pathes")
     fpathes = "/d/airy/airy/pathes"
-    lst = []
+    # fpathes = os.path.expanduser(
+    #     os.environ.get("RANGER_PATH_ALIASES", "~/.config/airy/pathes")
+    # )
     try:
         with open(fm.confpath(fpathes), "r") as f:
-            lst = f.readlines()
+            pathes = f.read()
     except OSError:
         return fm.notify(fpathes, bad=True)
 
     # FIXME: allow ".#"
-    lst = [l.split("#", 1)[0].strip().split(None, 1) for l in lst]
-    lst = filter(lambda e: len(e) > 1, lst)
-    for e in sorted(lst, key=lambda l: l[0]):  # reverse=True
+    for alias, path in parse_path_aliases(pathes):
         # ERR: ranger sorts by 2nd column by default... Qs: How to alterate?
-        fm.execute_console("map " + str(e[0]) + " cda " + str(e[1]))
+        fm.execute_console("map " + alias + " cda " + path)
 
 
 def hook_init(fm: FM) -> None:

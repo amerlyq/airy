@@ -39,7 +39,7 @@ def main():
     return lexer
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     # sys.argv[0] = re.sub(r'(-script\.pyw|\.exe)?$', '', sys.argv[0])
     lexer = main()
     # os.path.realpath('pygmentize')

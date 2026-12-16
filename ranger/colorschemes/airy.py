@@ -24,7 +24,7 @@ class Scheme(Solarized):
         if ctx.inactive_pane:  # or ctx.marked
             return fg, bg, attr
 
-        if ctx.duration_unpaired:
+        if getattr(ctx, "duration_unpaired", False):
             return 244, bg, attr | curses.A_DIM
 
         if ctx.link_link:

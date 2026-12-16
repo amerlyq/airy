@@ -1,5 +1,4 @@
 import os
-import re
 from enum import Enum, auto
 
 import ranger.gui.context as ctx
@@ -7,9 +6,15 @@ import ranger.gui.widgets.browsercolumn as B
 from ranger.container.fsobject import FileSystemObject
 
 try:
-    from plugins import vdconf
-except ImportError:
-    import vdconf
+    from vdbm.clip_names import clip_has_tag, clip_key
+except ModuleNotFoundError as error:
+    if error.name != "vdbm":
+        raise
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from vdbm.clip_names import clip_has_tag, clip_key
 
 
 class CustomKeys(Enum):
@@ -27,14 +32,13 @@ class CustomKeys(Enum):
 
 
 for key in CustomKeys:
-    ctx.CONTEXT_KEYS.append(key.name)
+    if key.name not in ctx.CONTEXT_KEYS:
+        ctx.CONTEXT_KEYS.append(key.name)
     # exec("ctx." + key + " = False")
     setattr(ctx.Context, key.name, False)
 
 
 OLD_HOOK_BEFORE_DRAWING = B.hook_before_drawing
-_CLIP_SUFFIX_RE = re.compile(r"_(?:" + vdconf.CLIP_SUFFIX + r")$")
-_V32_RE = re.compile(r"(?:^|_)v32(?:_|$)")
 
 
 def new_hook_before_drawing(
@@ -43,10 +47,10 @@ def new_hook_before_drawing(
     nm = fsobj.basename
     if fsobj.is_file and fsobj.video:
         stem = os.path.splitext(nm)[0]
-        if _CLIP_SUFFIX_RE.search(stem):
+        if clip_key(stem)[1]:
             color_list.append(
                 CustomKeys.clip_v32.name
-                if _V32_RE.search(stem)
+                if clip_has_tag(stem, "v32")
                 else CustomKeys.clip_suffix.name
             )
     if fsobj.is_link:

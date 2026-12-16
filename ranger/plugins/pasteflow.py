@@ -50,7 +50,8 @@ from os import path as fs
 
 from ranger.core.actions import Actions
 from ranger.core.loader import CopyLoader, Loadable
-from ranger.ext.safe_path import get_safe_path
+from ranger.ext.safe_path import SUFFIX, get_safe_path
+from fmops import paste as _paste_core
 
 try:
     from plugins import rhooks  # ranger imports plugins as `plugins.<name>`
@@ -98,18 +99,18 @@ _KINDS = {
 }
 
 _REG = rhooks.shared("pasteflow.reg", lambda: {"guard": {}, "cut": {}, "reset": {}})
+_HOOKS = _paste_core.PasteHooks(_REG)
 _STATE = rhooks.shared(
     "pasteflow.state", lambda: types.SimpleNamespace(current=None, handler=None)
 )
 
 
 def _register(kind: str, key: str, fn, priority: int) -> None:
-    _REG[kind][key] = (priority, fn)
+    _HOOKS.register(kind, key, fn, priority)
 
 
 def _ordered(kind: str) -> list[Callable]:
-    # stable: equal priority keeps registration order (dict order; same key keeps its slot)
-    return [fn for _, fn in sorted(_REG[kind].values(), key=lambda item: item[0])]
+    return _HOOKS.ordered(kind)
 
 
 def guard(key: str, fn, priority: int = 50) -> None:
@@ -147,44 +148,36 @@ def unmark(fm, paths) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _safe_like(dst: str, taken: set[str]) -> str:
-    """ranger's get_safe_path(), also treating names taken earlier in the same batch as existing."""
-
-    def exists(path: str) -> bool:
-        return fs.exists(path) or path in taken
-
-    if not exists(dst):
-        return dst
-    if not dst.endswith("_"):
-        dst += "_"
-        if not exists(dst):
-            return dst
-    n = 0
-    while exists(dst + str(n)):
-        n += 1
-    return dst + str(n)
+def _ranger_safe_path(path: str, taken: set[str]) -> str:
+    """Apply Ranger's suffix rule while reserving names predicted earlier in the batch."""
+    candidate = get_safe_path(path)
+    if candidate not in taken:
+        return candidate
+    if not path.endswith(SUFFIX):
+        path += SUFFIX
+        if not fs.exists(path) and path not in taken:
+            return path
+    number = 0
+    while fs.exists(path + str(number)) or path + str(number) in taken:
+        number += 1
+    return path + str(number)
 
 
 def predict_moves(
     paths, dest: str, overwrite: bool, make_safe_path=get_safe_path
 ) -> dict[str, str]:
     """Where ranger's mover will put each path (same rule as shutil_generatorized.move)."""
-    moves: dict[str, str] = {}
-    taken: set[str] = set()
-    for old in paths:
-        real = fs.join(dest, fs.basename(old))
-        if overwrite:
-            new = real
-        elif make_safe_path is get_safe_path:
-            new = _safe_like(real, taken)
-        else:
-            new = make_safe_path(real)
-            if new in taken:
-                _LOG.warning("cannot predict destination of %s", old)
-                continue
-        taken.add(new)
-        moves[old] = new
-    return moves
+    resolver = (
+        _ranger_safe_path
+        if make_safe_path is get_safe_path
+        else lambda path, _taken: make_safe_path(path)
+    )
+    return _paste_core.predict_moves(
+        paths,
+        dest,
+        overwrite,
+        resolver,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -192,62 +185,24 @@ def predict_moves(
 # --------------------------------------------------------------------------- #
 
 
-def _listing(directory: str) -> set[str]:
-    try:
-        return set(os.listdir(directory))
-    except OSError:
-        return set()
+_listing = _paste_core.directory_names
 
 
-class Paste:
+class Paste(_paste_core.PasteRequest):
     def __init__(self, fm, kind, dest, entries, call, opts, orig) -> None:
-        self.fm, self.kind, self.dest = fm, kind, dest
-        self.call, self.opts, self.orig = call, opts, orig
-        self._objs = {f.path: f for f in entries}  # everything that was in the buffer
-        self.entries = dict(self._objs)  # what will be pasted (guards may drop)
-        self.had_entries = bool(self.entries)
-        self.before: set[str] = set()
-        self.loader_seen = False
-        self._after: list[Callable[[Paste], None]] = []
-        self._finished = False
-        self._landed: set[str] | None = None
-
-    # -- for guards ---------------------------------------------------------- #
-
-    @property
-    def paths(self) -> list[str]:
-        return list(self.entries)
-
-    @property
-    def overwrite(self) -> bool:
-        return bool(self.call.get("overwrite"))
+        self.fm, self.orig = fm, orig
+        self.call, self.opts = call, opts
+        super().__init__(
+            kind,
+            dest,
+            {entry.path: entry for entry in entries},
+            bool(call.get("overwrite")),
+            _listing,
+        )
 
     @property
     def make_safe_path(self):
         return self.call.get("make_safe_path") or get_safe_path
-
-    def drop(self, paths) -> None:
-        for path in paths:
-            self.entries.pop(path, None)
-
-    def after(self, fn: Callable[[Paste], None]) -> None:
-        """fn(p) once the files have really landed (or the paste ended early)."""
-        self._after.append(fn)
-
-    # -- results ------------------------------------------------------------ #
-
-    def landed(self) -> set[str]:
-        """Basenames that appeared in dest. Overwrite creates nothing new by name: then the
-        source basenames that exist in dest count."""
-        if self._landed is None:
-            now = _listing(self.dest)
-            new = now - self.before
-            if not new:
-                new = {fs.basename(path) for path in self.entries} & now
-            self._landed = new
-        return self._landed
-
-    # -- run ------------------------------------------------------------------ #
 
     def launch(self) -> None:
         fm = self.fm
@@ -275,8 +230,8 @@ class Paste:
         if JUMP and self.kind in JUMP_KINDS and self.opts.get("jump", True):
             self.after(_jump)  # registered last: runs after the guards' jobs
         saved = fm.copy_buffer
-        swapped = len(self.entries) != len(self._objs)
-        kept = {self._objs[path] for path in self.entries}
+        swapped = len(self.entries) != len(self._objects)
+        kept = {self._objects[path] for path in self.entries}
         if swapped:  # the original reads fm.copy_buffer: hand it the reduced set
             fm.copy_buffer = kept
         kwargs = dict(self.call)
@@ -302,9 +257,6 @@ class Paste:
             self.finish()
 
     def finish(self) -> None:
-        if self._finished:
-            return
-        self._finished = True
         _trace("finish paste=%#x state=%#x", id(self), id(_STATE))
         _dbg(
             "finish kind=%s loader_seen=%s after-callbacks=%d",
@@ -312,11 +264,13 @@ class Paste:
             self.loader_seen,
             len(self._after),
         )
-        for fn in self._after:
-            try:
-                fn(self)
-            except Exception:
-                _LOG.exception("pasteflow after-callback %r failed", fn)
+        super().finish(
+            lambda callback, error: _LOG.error(
+                "pasteflow after-callback %r failed",
+                callback,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -438,52 +392,21 @@ def run_custom(fm, operation: Callable) -> None:
     jump_to_created(fm, dest, before)
 
 
-## ALT: opt-in command in commands.py, no global patching.
-##      benefit: only mappings that use it jump; breaks with vdsym's old async guards (queued
-##      Loadable ran BEFORE the CopyLoader existed) and cannot cover :paste_symlink
-# class paste_jump(Command):
-#     def execute(self):
-#         fm = self.fm; d = fm.thisdir
-#         names = {f.basename for f in fm.copy_buffer}
-#         before = {f.basename for f in (d.files_all or ())}
-#         fm.paste(overwrite='overwrite' in self.args[1:])
-#         def gen():
-#             yield
-#             d.load_content(schedule=False)
-#             new = {f.basename for f in d.files_all} - before or names
-#             for f in d.files:
-#                 if f.basename in new:
-#                     if fm.thisdir is d: d.move_to_obj(f)
-#                     break
-#         fm.loader.add(Loadable(gen(), 'paste_jump'), append=True)
-
-
 # --------------------------------------------------------------------------- #
 # guard chain
 # --------------------------------------------------------------------------- #
 
 
 def _run(p: Paste) -> None:
-    chain = _ordered("guard")
+    def failed(guard, error):
+        _LOG.error(
+            "pasteflow: %r failed; paste aborted",
+            guard,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        p.fm.notify("paste aborted: a guard failed (:display_log)", bad=True)
 
-    def step(i: int = 0) -> None:
-        if i >= len(chain):
-            return p.launch()
-        answered: list[bool] = []
-
-        def proceed() -> None:
-            if answered:  # a prompt answered twice must not paste twice
-                return
-            answered.append(True)
-            step(i + 1)
-
-        try:
-            chain[i](p, proceed)
-        except Exception:
-            _LOG.exception("pasteflow: %r failed; paste aborted", chain[i])
-            p.fm.notify("paste aborted: a guard failed (:display_log)", bad=True)
-
-    step()
+    _paste_core.run_guard_chain(p, _ordered("guard"), failed)
 
 
 # --------------------------------------------------------------------------- #

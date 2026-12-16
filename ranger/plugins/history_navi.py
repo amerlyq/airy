@@ -52,6 +52,7 @@ FORK = "truncate"
 import os
 
 import ranger
+from fmops.history import record_visit
 
 _RANGER_DIR = os.path.dirname(os.path.abspath(ranger.__file__)) + os.sep
 
@@ -80,36 +81,9 @@ def _is_step(frame):
     return False
 
 
-## ALG: one jump records old and new, relative to the CURRENT index (not to the list end!):
-# A → D: [A, D] @D
-# D → S1: current is already D; [A, D, S1]
-# S1 → S2: [A, D, S1, S2]
-# S2 → A: [A, D, S1, S2, A], so [5/5]
-# history-back steps S2, S1, D, A, one entry per jump
-# <H> from D to A: [A, D, S1, S2, A] @A is not touched by add; jumping A → D again:
-#   next entry already is D → just move index forward, nothing is appended
-# ALT:BUG: dedup messes history chain when chained symlinks walk you back to starting dir
 def _visit(h, item):
-    """Make `item` the current entry of tab history `h`: stay, retrace forward, or fork."""
-    items = h.history
-    if not items:
-        items.append(item)
-        h.index = 0
-        return
-    h.index = max(0, min(h.index, len(items) - 1))
-    if items[h.index] == item:
-        return
-    nxt = h.index + 1
-    if nxt < len(items) and items[nxt] == item:
-        h.index = nxt
-        return
-    if FORK == "truncate":
-        del items[nxt:]
-    items.insert(nxt, item)
-    h.index = nxt
-    if h.maxlen and len(items) > h.maxlen:
-        del items[0]
-        h.index -= 1
+    """Ranger adapter: apply the configured fork policy to the tab's history object."""
+    record_visit(h, item, FORK)
 
 
 _enter_dir = Tab.enter_dir
@@ -248,25 +222,3 @@ def tb_left(self, bar):
 
 
 TitleBar._get_left_part = tb_left
-
-## ALT: prepend to statusbar below
-# from ranger.gui.widgets.statusbar import StatusBar
-# _sb_left = StatusBar._get_left_part
-#
-# def sb_left(self, bar):
-#     _sb_left(self, bar)
-#     n = len(bar.left)
-#     bar.left.add(_hist(self), "history")
-#     bar.left.add_space()
-#     bar.left[:] = bar.left[n:] + bar.left[:n]
-# StatusBar._get_left_part = sb_left
-#
-## statusbar: append (right edge)
-# _sb_right = StatusBar._get_right_part
-# def sb_right(self, bar):
-#     _sb_right(self, bar)
-#     n = len(bar.right)
-#     bar.right.add(_hist(self), "history")
-#     bar.right.add_space()
-#     bar.right[:] = bar.right[n:] + bar.right[:n]
-# StatusBar._get_right_part = sb_right

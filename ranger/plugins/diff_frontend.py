@@ -4,6 +4,7 @@ import shlex
 from collections.abc import Callable
 
 from ranger.api.commands import Command
+from fmops import diff as _diff_core
 
 # DEV: df cidx!=tidx: search file with same name in tidx
 #   -- if no such file == show error
@@ -72,10 +73,7 @@ exit "$rc"
 
 
 def _is_cmp_list(cmd: list[str]) -> bool:
-    return cmd[0] == "cmp" and any(
-        a == "--verbose" or (a[:1] == "-" and a[1:2] != "-" and "l" in a)
-        for a in cmd[1:]
-    )
+    return _diff_core.is_cmp_list(cmd)
 
 
 FALLBACKS: dict[str, Callable] = {}
@@ -86,7 +84,7 @@ FALLBACK_FLAGS = {"F": "duration"}
 def _duration_next(cur, tgt, cross, current, target):
     """Advance to the next member of each current duration group."""
     try:
-        from plugins.vddur_sort_linemode import duration_groups
+        from plugins.vdmedia.duration import duration_groups
     except ImportError:
         return None
 
@@ -150,21 +148,13 @@ def _pick(
 
 
 def _pick_selection(cur, tgt, cross: bool):
-    cm, tm = cur.thisdir.marked_items, tgt.thisdir.marked_items
-    if cross and not cm and not tm:
-        return [cur.thisfile, tgt.thisfile]
-    if not cross or not tm:
-        match cm:
-            case [a]:  # gliding diff: marked vs cursor
-                return [a, cur.thisfile]
-            case [_, _]:
-                return list(cm)
-        raise ValueError("curr_tab: select one or two files")
-    if not cm and len(tm) == 1:
-        return [cur.thisfile, tm[0]]
-    if len(cm) == 1 and len(tm) == 1:
-        return [cm[0], tm[0]]
-    raise ValueError("incompatible selection")
+    return _diff_core.pick_selection(
+        cur.thisdir.marked_items,
+        cur.thisfile,
+        tgt.thisdir.marked_items,
+        tgt.thisfile,
+        cross,
+    )
 
 
 class df(Command):

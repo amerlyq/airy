@@ -13,13 +13,20 @@ import shlex
 
 from ranger.api.commands import Command
 
-# NOTE: same list/order as the old .zshrc block; order matters (later overrides earlier)
-ALIAS_FILES = (
-    "/d/airy/zsh/arc/alias/aliases",
-    "/d/airy/zsh/cfg/aliases_git",
-    "/d/airy/zsh/cfg/aliases",
-    "/d/airy/ssh/alias",
-)
+# NOTE: same list/order as the old .zshrc block; order matters (later overrides earlier).
+# RANGER_ZSH_ALIAS_FILES can replace the defaults with an os.pathsep-separated list.
+# _CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+# ALIAS_FILES = tuple(
+#     os.path.expanduser(path)
+#     for path in os.environ.get(
+#         "RANGER_ZSH_ALIAS_FILES",
+#         os.path.join(_CONFIG_HOME, "zsh", "aliases")
+#         + os.pathsep
+#         + os.path.join(_CONFIG_HOME, "zsh", "aliases_git"),
+#     ).split(os.pathsep)
+#     if path
+# )
+ALIAS_FILES = ("/d/airy/zsh/cfg/aliases", "/d/airy/zsh/cfg/aliases_git")
 
 # NOTE: $1 = user command; `.` = source; missing file is skipped silently (-r guard)
 _SCRIPT = (

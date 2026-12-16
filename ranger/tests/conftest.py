@@ -21,7 +21,14 @@ def run_isolated_test_module():
         with tempfile.TemporaryDirectory(prefix="ranger-plugin-test-") as scratch:
             env = os.environ.copy()
             env.update(TMPDIR=scratch, PYTHONDONTWRITEBYTECODE="1")
-            env["PYTHONPATH"] = os.pathsep.join((str(ROOT), env.get("PYTHONPATH", "")))
+            env["PYTHONPATH"] = os.pathsep.join(
+                (
+                    str(ROOT),
+                    str(ROOT / "src"),
+                    str(ROOT / "tests"),
+                    env.get("PYTHONPATH", ""),
+                )
+            )
             return subprocess.run(
                 [sys.executable, str(script)],
                 cwd=ROOT,

@@ -20,17 +20,10 @@ an `exec printf` snapshot observes execution without relying on IPC replies.
 from __future__ import annotations
 
 import curses
-import mimetypes
 import os
-import shlex
-import socket
-import stat
-import tempfile
+import tempfile  # noqa: F401 -- tests patch tempfile.tempdir through the plugin module.
 import time
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
-from pathlib import Path
-from typing import NamedTuple
 
 import ranger.api
 
@@ -50,15 +43,6 @@ SOCKET_GLOB = "imv-*.sock"
 #   while tracking, to verify that imv shows the same image as ranger.
 # REQUIRES: ranger `set collapse_preview true` (default) for the column to collapse.
 IMV_HIDE_PREVIEW = True
-## ALT: env var RANGER_IMV_SYNC + `exit 1` for image/* in scope.sh -- still spawns scope.sh
-##   per viewed image, caches "no preview" verdicts in fm.previews (needs clear to revert),
-##   and blocks manual preview unconditionally.
-# IMV_COLLAPSE_IMAGE_PREVIEW = True
-# IMV_PREVIEW_ENV = "RANGER_IMV_SYNC"
-# OPTION: keep animated webp out of the playlist (imv drops them => indexes shift).
-#   Probing costs one 40-byte read per candidate, so only webp bigger than the threshold
-#   are probed (cached by path+mtime). TRADEOFF: smaller animated webp are NOT detected
-#   (-> use IMV_SYNC_MODE="name"). Set IMV_SKIP_ANIM=False to remove all probing cost.
 IMV_SKIP_ANIM = True
 IMV_ANIM_MIN_SIZE = (
     500_000  # bytes; sanity threshold, adjust to your animated/still split
@@ -79,151 +63,35 @@ TRACKING_MAPS = {
 }
 
 
-def _looks_like_image(path: str) -> bool:
-    mime, _ = mimetypes.guess_type(path)
-    return bool(mime and mime.startswith("image/")) or Path(path).suffix.lower() in {
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".gif",
-        ".webp",
-        ".avif",
-        ".heic",
-        ".heif",
-        ".tif",
-        ".tiff",
-        ".bmp",
-        ".svg",
-        ".qoi",
-        ".jxl",
-    }
+from integ import imv_ipc as _imv_core
 
-
-@lru_cache(maxsize=65536)
-def _is_animated_webp(path: str, mtime_ns: int) -> bool:
-    """imv can't load animated webp and silently drops it from its list.
-
-    WHY: cache key has mtime so a rewritten file is re-probed; only 40 bytes read.
-    DEBUG: unreadable file => False (treated as showable; imv count check will flag it).
-    """
-    try:
-        with open(path, "rb") as f:
-            return b"ANIM" in f.read(ANIM_PROBE_BYTES)
-    except OSError:
-        return False
+IPC_TIMEOUT = _imv_core.IPC_TIMEOUT
+IPC_MAX_BYTES = _imv_core.IPC_MAX_BYTES
+SOCKET_GLOB = _imv_core.SOCKET_GLOB
+ANIM_PROBE_BYTES = _imv_core.ANIM_PROBE_BYTES
+SocketInfo = _imv_core.SocketInfo
+Snapshot = _imv_core.Snapshot
+_looks_like_image = _imv_core._looks_like_image
+_is_animated_webp = _imv_core._is_animated_webp
+_sockets = _imv_core._sockets
 
 
 def _imv_can_show(entry) -> bool:
-    """Playlist membership == what imv will really keep in its own list.
-
-    INVARIANT: ranger index N in playlist <=> imv index N; any file imv skips
-      MUST be excluded here, else goto/back-sync shift by one and self-oscillate.
-    EXTEND: add other imv-unloadable formats here (single place).
-    """
-    if entry.is_directory or not _looks_like_image(entry.path):
-        return False
-    if IMV_SKIP_ANIM and entry.path.lower().endswith(".webp"):
-        stat_ = entry.stat
-        # WHY: size gate first -- stat is already loaded by ranger, the probe opens a file
-        if stat_ and stat_.st_size > IMV_ANIM_MIN_SIZE:
-            return not _is_animated_webp(entry.path, stat_.st_mtime_ns)
-    return True
-
-
-class SocketInfo(NamedTuple):
-    path: str
-    device: int
-    inode: int
-    modified_ns: int
-
-
-def _sockets() -> set[SocketInfo]:
-    """Socket identity includes inode/mtime so a reused PID can be tracked again."""
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    found = set()
-    try:
-        for path in Path(runtime).glob(SOCKET_GLOB):
-            try:
-                info = path.stat()
-            except OSError:
-                continue  # imv may exit during discovery
-            if stat.S_ISSOCK(info.st_mode):
-                found.add(
-                    SocketInfo(str(path), info.st_dev, info.st_ino, info.st_mtime_ns)
-                )
-    except OSError:
-        pass
-    return found
+    return _imv_core.imv_can_show(entry, IMV_SKIP_ANIM, IMV_ANIM_MIN_SIZE)
 
 
 def _send_command(sock_path: str, command: str) -> bool:
-    """Wait for server EOF after half-close: prior commands are now enqueued."""
-    payload = os.fsencode(command) + b"\n"
-    if b"\0" in payload or len(payload) > IPC_MAX_BYTES:
-        raise ValueError("imv command exceeds IPC limit or contains NUL")
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(IPC_TIMEOUT)
-            connection.connect(sock_path)
-            connection.sendall(payload)
-            connection.shutdown(socket.SHUT_WR)
-            while connection.recv(4096):
-                pass
-        return True
-    except OSError:
-        return False
-
-
-class Snapshot(NamedTuple):
-    path: str
-    index: int
-    count: int
+    return _imv_core.send_command(
+        sock_path, command, timeout=IPC_TIMEOUT, max_bytes=IPC_MAX_BYTES
+    )
 
 
 def _snapshot(sock: str) -> Snapshot | None:
-    # A private directory prevents late execs from recreating an unlinked file
-    # after timeout. NUL framing preserves newlines and whitespace in filenames.
-    with tempfile.TemporaryDirectory(prefix="ranger-imv-") as directory:
-        result = Path(directory) / "selection"
-        command = (
-            "exec printf '%s\\0%s\\0%s\\0' "
-            '"$imv_current_file" "$imv_current_index" "$imv_file_count" > '
-            + shlex.quote(str(result))
-        )
-        if not _send_command(sock, command):
-            return None
-        deadline = time.monotonic() + IPC_TIMEOUT
-        while True:
-            try:
-                data = result.read_bytes()
-            except FileNotFoundError:
-                data = b""
-            if data.endswith(b"\0") and data.count(b"\0") == 3:
-                path, index, count, _ = data.split(b"\0")
-                try:
-                    return Snapshot(os.fsdecode(path), int(index), int(count))
-                except ValueError:
-                    return None
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.005)
+    return _imv_core.snapshot(sock, send_command=_send_command, timeout=IPC_TIMEOUT)
 
 
 def _open_commands(paths: tuple[str, ...]) -> list[str]:
-    """Quote before chunking; never split a path across imv commands."""
-    commands = []
-    command = "open"
-    for path in paths:
-        argument = " " + shlex.quote(path)
-        if len(os.fsencode("open" + argument + "\n")) > IPC_MAX_BYTES:
-            raise ValueError(f"Path too long for imv IPC: {path}")
-        if len(os.fsencode(command + argument + "\n")) > IPC_MAX_BYTES:
-            commands.append(command)
-            command = "open"
-        command += argument
-    if command != "open":
-        commands.append(command)
-    return commands
+    return _imv_core.open_commands(paths, max_bytes=IPC_MAX_BYTES)
 
 
 class ImvSync:
@@ -351,24 +219,6 @@ class ImvSync:
             self.saved_preview = None
         self.fm.ui.redraw_window()
 
-    ## ALT: env-var variant (see IMV_COLLAPSE_IMAGE_PREVIEW above); scope.sh counterpart disabled too
-    # def apply_preview_mode(self, tracking):
-    #     """Tracking on => scope.sh refuses image previews => ranger collapses preview column.
-
-    #     WHY env: ranger spawns scope.sh from its own process, so os.environ is inherited.
-    #     DEBUG: ranger caches per-path preview verdicts (fm.previews); clear on every
-    #       transition or stale "has preview"/"no preview" stays until file mtime changes.
-    #     PROBABLY: redraw_window is needed to drop an already-drawn image overlay.
-    #     """
-    #     if not IMV_COLLAPSE_IMAGE_PREVIEW:
-    #         return
-    #     if tracking:
-    #         os.environ[IMV_PREVIEW_ENV] = "1"
-    #     else:
-    #         os.environ.pop(IMV_PREVIEW_ENV, None)
-    #     self.fm.previews.clear()
-    #     self.fm.ui.redraw_window()
-
     def discover(self):
         current = _sockets()
         self.ignored.intersection_update(current)
@@ -459,8 +309,6 @@ class ImvSync:
                 entry.path
                 for entry in (directory_files or ())
                 # if not entry.is_directory and _looks_like_image(entry.path)
-                # ## ALT: plain extension filter -- simpler/faster, but includes
-                # ##   animated webp which imv skips => index shift + sync loop
                 if _imv_can_show(entry)
             )
             if paths or deleted:

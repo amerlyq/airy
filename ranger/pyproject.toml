@@ -1,13 +1,24 @@
 [project]
-name = "ranger-plugin-tests"
+name = "ranger-plugin-core"
 version = "0.0.0"
-requires-python = ">=3.14,<3.15"
+requires-python = ">=3.12,<3.15"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["fmops*", "integ*", "vdbm*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-pythonpath = [".", "plugins"]
-addopts = "-ra -m 'not benchmark' --ignore=plugins/ranger-archives/tests"
+pythonpath = [".", "plugins", "src", "tests"]
+addopts = "-ra -m 'not benchmark' --import-mode=importlib --ignore=plugins/ranger-archives/tests"
 markers = [
     "integration: exercises a plugin together with Ranger or other plugins",
     "benchmark: filesystem performance test, excluded from the default run",
