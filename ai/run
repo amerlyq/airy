@@ -209,12 +209,12 @@ in aic)
   set -- codex "$@"
   rargs+=(
     # --mount=type=bind,"src=/cache/irome_db,dst=/cache/irome_db,ro=true,bind-propagation=rslave"
-    # --mount=type=bind,"src=/media/pro/vd,dst=/media/pro/vd,ro=true,bind-propagation=rslave"
+    --mount=type=bind,"src=/media/lexar,dst=/media/lexar,ro=true,bind-propagation=rslave"
 
     --mount=type=bind,"src=/usr/lib/python3.14/site-packages/ranger,dst=/usr/lib/python3.14/site-packages/ranger,ro=true"
   )
   [[ $(realpath "$repodir") == $(realpath /d/airy) ]] || rargs+=(
-    --mount=type=bind,"src=/data/aura/airy/ranger/plugins,dst=/data/aura/airy/ranger/plugins,ro=false,bind-propagation=rslave"
+    --mount=type=bind,"src=/d/airy/ranger,dst=/d/airy/ranger,ro=true,bind-propagation=rslave"
   )
 
 ;; aid)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Sequence
 from os import path as fs
@@ -138,6 +139,15 @@ def _guard_move(
     The scan runs in a background thread (C.ASYNC_SCAN): "scanning ..." shows at once and the
     prompt follows; prompts name a single link (cut to the screen width), else only count.
     """
+    pasteflow._trace(
+        "vdguard scan start op=%s paths=%r roots=%r link_roots=%r cache=%#x async=%r",
+        op,
+        list(paths),
+        _core.vdsym.roots(),
+        _core.vdsym.link_roots(),
+        id(_core._cache),
+        C.ASYNC_SCAN,
+    )
     key = tuple(paths)
     waiting = _PENDING.get(key)
     if waiting is not None:  # same files are being asked about right now
@@ -168,6 +178,12 @@ def _guard_move(
         )
 
     def decide(result) -> None:
+        pasteflow._trace(
+            "vdguard scan result op=%s paths=%r result=%r",
+            op,
+            list(paths),
+            result,
+        )
         if result is None:  # the scan itself failed (traceback in :display_log)
             ask(
                 f"link scan failed -- {op} anyway? (y / C=cancel)",
@@ -467,12 +483,27 @@ _POLICY_STATE = rhooks.shared(
 def _on_reset(fm) -> None:
     now = time.monotonic()
     _POLICY_STATE.reset(ANSWER_TTL, now)
+    pasteflow._trace(
+        "vdguard reset fm=%#x current=%r answered=%r",
+        id(fm),
+        dict(_POLICY_STATE.current),
+        dict(_POLICY_STATE.answered),
+    )
 
 
 def _on_cut(fm, paths) -> None:
+    pasteflow._trace(
+        "vdguard cut hook fm=%#x paths=%r prompt_on_cut=%r current=%r answered=%r",
+        id(fm),
+        list(paths),
+        C.PROMPT_ON_CUT,
+        dict(_POLICY_STATE.current),
+        dict(_POLICY_STATE.answered),
+    )
     if not C.PROMPT_ON_CUT:  # answers come at paste time only
         return
     fresh = _POLICY_STATE.fresh(paths)
+    pasteflow._trace("vdguard cut fresh=%r", fresh)
     if not fresh:
         return
 
@@ -507,18 +538,34 @@ def _guard_links(p, proceed) -> None:
 
 
 def _guard_dangling(p, proceed) -> None:
-    """Hold dangling destinations aside while overwrite-copy or symlink paste replaces them."""
-    symlink_paste = p.kind == "symlink" and bool(p.entries)
-    dangling = _guard_core.dangling_overwrite_targets(
-        p.paths,
+    """Stage dangling destinations for overwrite-copy and symlink-paste operations."""
+    pasteflow._trace(
+        "vdguard dangling guard kind=%s dest=%r fm_dest=%r entries=%r",
+        p.kind,
         p.dest,
-        copy=(p.kind == "copy" and bool(p.entries)) or symlink_paste,
-        overwrite=p.overwrite or symlink_paste,
-        append=bool(p.call.get("append")),
-        is_directory=fs.isdir,
-        is_symlink=fs.islink,
-        is_dangling=_dangling,
+        getattr(getattr(p.fm, "thisdir", None), "path", None),
+        [(entry.path, entry.basename) for entry in p.entries.values()],
     )
+    if p.kind == "symlink" and p.entries:
+        destination = p.fm.thisdir.path
+        dangling = []
+        if fs.isdir(destination):
+            for entry in p.entries.values():
+                target = fs.join(destination, entry.basename)
+                if fs.islink(target) and _dangling(target):
+                    dangling.append(target)
+        pasteflow._trace("vdguard dangling guard targets=%r", dangling)
+    else:
+        dangling = _guard_core.dangling_overwrite_targets(
+            p.paths,
+            p.dest,
+            copy=p.kind == "copy" and bool(p.entries),
+            overwrite=p.overwrite,
+            append=bool(p.call.get("append")),
+            is_directory=fs.isdir,
+            is_symlink=fs.islink,
+            is_dangling=_dangling,
+        )
     if dangling:
         job = _DanglingPasteJob(p.fm, dangling)
         if not job.stage():
@@ -533,10 +580,24 @@ def _guard_moves(p, proceed) -> None:
     if p.kind != "move" or not p.entries:
         return proceed()
     fm, paths, target = p.fm, p.paths, p.dest
+    pasteflow._trace(
+        "vdguard move guard fm=%#x paths=%r target=%r current=%r answered=%r",
+        id(fm),
+        paths,
+        target,
+        dict(_POLICY_STATE.current),
+        dict(_POLICY_STATE.answered),
+    )
 
     def go() -> None:
         wanted = _POLICY_STATE.consume(paths)
         active = _guard_core.active_move_policies(wanted)
+        pasteflow._trace(
+            "vdguard move policies paths=%r wanted=%r active=%r",
+            paths,
+            wanted,
+            active,
+        )
         job = leave_job = None
         moves: dict[str, str] = {}
         if p.opts.get("leave_symlink") and fs.isdir(target):
@@ -579,3 +640,12 @@ pasteflow.on_cut("vdguard", _on_cut)
 pasteflow.guard("vdguard.links", _guard_links, 10)
 pasteflow.guard("vdguard.dangling", _guard_dangling, 90)
 pasteflow.guard("vdguard.moves", _guard_moves, 90)
+pasteflow._trace(
+    "vdguard registered module=%s module_id=%#x pasteflow_module=%s pasteflow_id=%#x guards=%r cuts=%r",
+    __name__,
+    id(sys.modules[__name__]),
+    pasteflow.__name__,
+    id(pasteflow),
+    sorted(pasteflow._REG["guard"]),
+    sorted(pasteflow._REG["cut"]),
+)

@@ -1,0 +1,24 @@
+[user]
+  # NOTE: enforce local user.name/email per each repo
+  useConfigOnly = true
+[init]
+  defaultBranch = main
+[core]
+  # NOTE: allow cyrillic filenames in terminal
+  quotepath = false
+  whitespaces = trailing-space,tab-in-indent,space-before-tab
+  # pager = diff-so-fancy | less --tabs=4 -RFX
+  # pager = delta
+  pager = less --tabs=4 -RFX
+[safe]
+	directory = /etc
+[interactive]
+	# diffFilter = diff-so-fancy --patch
+	diffFilter = delta --color-only
+[delta]
+  navigate = true
+[filter "lfs"]
+	clean = git-lfs clean -- %f
+	smudge = git-lfs smudge -- %f
+	process = git-lfs filter-process
+	required = true

@@ -69,6 +69,48 @@ def _run_isolated_case():
     assert os.readlink(os.path.join(dst, "c.txt")) == "../src/c.txt"
     assert cur(fm) == "c.txt"
 
+    # 2b absolute and relative paste replace dangling symlinks without vdguard loaded
+    for basename, relative in (("a.txt", False), ("c.txt", True)):
+        fm, d, sd, src, dst = setup()
+        target = os.path.join(dst, basename)
+        os.symlink(os.path.join(dst, "missing", basename), target)
+        fm.copy_buffer = {f for f in sd.files_all if f.basename == basename}
+        os.chdir(dst)
+        fm.paste_symlink(relative=relative)
+        pump(fm)
+        assert os.path.islink(target)
+        assert os.path.realpath(target) == os.path.join(src, basename)
+        assert not any(".vdsym-dangling-" in name for name in os.listdir(dst))
+
+    # 2c reported clip layout and basename: /vd_ssdt5/... -> /irome_view/view/2025/...
+    root = tempfile.mkdtemp()
+    src = os.path.join(root, "media", "lexar", "vd_ssdt5", "2026-11-27")
+    dst = os.path.join(
+        root, "media", "lexar", "irome_view", "view", "2025", "2025-12-15b"
+    )
+    os.makedirs(src)
+    os.makedirs(dst)
+    basename = "clip_01m12s0.mp4"
+    source = os.path.join(src, basename)
+    target = os.path.join(dst, basename)
+    with open(source, "w") as stream:
+        stream.write("source")
+    os.symlink(os.path.join(dst, "missing", basename), target)
+    fm = make_fm(dst)
+    dest_dir = fm.get_directory(dst)
+    dest_dir.load_content(schedule=False)
+    fm.thistab.thisdir = dest_dir
+    fm.thistab.pathway = (dest_dir,)
+    source_dir = fm.get_directory(src)
+    source_dir.load_content(schedule=False)
+    fm.copy_buffer = {f for f in source_dir.files_all if f.basename == basename}
+    os.chdir(dst)
+    fm.paste_symlink()
+    pump(fm)
+    assert os.path.islink(target)
+    assert os.path.realpath(target) == source
+    assert not any(".vdsym-dangling-" in name for name in os.listdir(dst))
+
     # 3 cut: move, jump
     fm, d, sd, src, dst = setup()
     fm.copy_buffer = {f for f in sd.files_all if f.basename in ("c.txt", "b.txt")}

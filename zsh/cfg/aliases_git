@@ -54,7 +54,7 @@ alias gcom='git checkout main'  # ALT: derive default branch
 alias gcp='git cherry-pick'
 alias gcpa='gcp --abort'
 alias gcpc='gcp --continue'
-alias gcs='git show'
+alias gcs='git show -M --color-moved'
 alias gcss='git show --stat'
 alias gcsd='git show --diff-filter=d --pretty=short --show-signature'
 alias gcsl='git --no-pager show --name-status --format=""'

@@ -35,23 +35,35 @@ TROUBLESHOOT
   another plugin wrapped Actions.paste *args/**kw without functools.wraps: signature cannot be
   normalized -> that call passes through UNGUARDED (logged once)
 EXTEND: new paste-like Action -> add its name + kind to _KINDS; jump to LAST -> reversed(d.files)
+
+DANGLING destination links (name taken by the link itself, exists() says "free"):
+  pl pL        link replaced (staged aside, restored if nothing was created)
+  po pO        link replaced, never written through
+  pp pP pj     link KEPT as `name_` / `name_0`..., real file takes `name`
+  unreachable target (EACCES, hung mount) is NOT dangling: new entry gets the suffix instead
+DIAG? EEXIST on pl, or a file appearing at a link's target: the wrapper did not run ->
+  with DEBUG=True every paste logs "action enter"; if missing, see _rebind_commands()
 """
 
 from __future__ import annotations
 
+import errno
 import inspect
 import logging
 import os
 import sys
+import time
 import traceback
 import types
 from collections.abc import Callable
 from os import path as fs
 
+import ranger.api
 from ranger.core.actions import Actions
 from ranger.core.loader import CopyLoader, Loadable
 from ranger.ext.safe_path import SUFFIX, get_safe_path
 from fmops import paste as _paste_core
+from fmops.symlink import is_dangling
 
 try:
     from plugins import rhooks  # ranger imports plugins as `plugins.<name>`
@@ -148,19 +160,47 @@ def unmark(fm, paths) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _ranger_safe_path(path: str, taken: set[str]) -> str:
-    """Apply Ranger's suffix rule while reserving names predicted earlier in the batch."""
-    candidate = get_safe_path(path)
-    if candidate not in taken:
-        return candidate
+## ALT: built on ranger's own get_safe_path(), so prediction followed upstream rule changes for
+##      free.  Replaced because exists() reports a dangling link as a free name.
+# def _ranger_safe_path(path: str, taken: set[str]) -> str:
+#     """Apply Ranger's suffix rule while reserving names predicted earlier in the batch."""
+#     candidate = get_safe_path(path)
+#     if candidate not in taken:
+#         return candidate
+#     if not path.endswith(SUFFIX):
+#         path += SUFFIX
+#         if not fs.exists(path) and path not in taken:
+#             return path
+#     number = 0
+#     while fs.exists(path + str(number)) or path + str(number) in taken:
+#         number += 1
+#     return path + str(number)
+
+
+# WHY: same suffix order as ranger (name, name_, name_0, ...) but lexists(), so ANY entry,
+#      live or broken link included, occupies its name.  Used for new names AND link backups.
+# EXTEND: other backup scheme (e.g. keep the file extension last) -> change only here.
+def _safe_path(path: str, taken: set[str] | frozenset = frozenset()) -> str:
+    def busy(candidate: str) -> bool:
+        return fs.lexists(candidate) or candidate in taken
+
+    if not busy(path):
+        return path
     if not path.endswith(SUFFIX):
         path += SUFFIX
-        if not fs.exists(path) and path not in taken:
+        if not busy(path):
             return path
     number = 0
-    while fs.exists(path + str(number)) or path + str(number) in taken:
+    while busy(path + str(number)):
         number += 1
     return path + str(number)
+
+
+def _ranger_safe_path(path: str, taken: set[str]) -> str:
+    """Predict the mover's name: a dangling link at `path` itself will be parked first."""
+    if path not in taken and fs.islink(path) and is_dangling(path):
+        return path
+    return _safe_path(path, taken)
 
 
 def predict_moves(
@@ -186,6 +226,128 @@ def predict_moves(
 
 
 _listing = _paste_core.directory_names
+
+
+def _stage_dangling_symlink_targets(paste):
+    """Move dangling destinations aside immediately before Ranger creates paste symlinks."""
+    _trace(
+        "dangling stage inspect kind=%s dest=%r fm_dest=%r entries=%r",
+        paste.kind,
+        paste.dest,
+        getattr(getattr(paste.fm, "thisdir", None), "path", None),
+        [(entry.path, entry.basename) for entry in paste.entries.values()],
+    )
+    if paste.kind != "symlink" or not paste.entries:
+        return []
+    destination = paste.fm.thisdir.path
+    if not fs.isdir(destination):
+        _trace("dangling stage skip destination not directory: %r", destination)
+        return []
+
+    stages = []
+    try:
+        for entry in paste.entries.values():
+            target = fs.join(destination, entry.basename)
+            if not fs.islink(target):
+                _trace(
+                    "dangling stage skip not-link source=%r target=%r",
+                    entry.path,
+                    target,
+                )
+                continue
+            try:
+                os.stat(target)
+            except (FileNotFoundError, NotADirectoryError):
+                _trace("dangling stage stat says dangling target=%r", target)
+            except OSError as error:
+                if error.errno != errno.ELOOP:
+                    _trace(
+                        "dangling stage stat error target=%r error=%r", target, error
+                    )
+                    continue
+                _trace("dangling stage stat loop target=%r", target)
+            else:
+                _trace("dangling stage skip live-link target=%r", target)
+                continue
+            backup = f"{target}.vdsym-dangling-{os.getpid()}-{time.time_ns()}"
+            os.replace(target, backup)
+            stages.append((target, backup))
+            _trace("dangling stage moved target=%r backup=%r", target, backup)
+    except OSError as error:
+        _finish_dangling_symlink_targets(stages)
+        _trace("dangling stage failed error=%r staged=%r", error, stages)
+        paste.fm.notify(f"could not stage dangling symlink: {error}", bad=True)
+        return None
+    _trace("dangling stage complete stages=%r", stages)
+    return stages
+
+
+def _finish_dangling_symlink_targets(stages) -> None:
+    """Discard staged links after replacement; restore links when Ranger left target absent."""
+    for target, backup in stages:
+        try:
+            if fs.lexists(target):
+                if fs.lexists(backup):
+                    os.unlink(backup)
+                    _trace(
+                        "dangling stage committed target=%r removed_backup=%r",
+                        target,
+                        backup,
+                    )
+            elif fs.lexists(backup):
+                os.replace(backup, target)
+                _trace("dangling stage restored target=%r backup=%r", target, backup)
+        except OSError:
+            _LOG.exception(
+                "pasteflow: could not finish dangling symlink replacement %s", target
+            )
+
+
+# WHY here (CopyLoader creation) and not in a guard:
+#   - a later guard may still cancel the paste, and `after` callbacks never run then
+#   - it also covers a CopyLoader created while Actions.paste is not wrapped
+# INVARIANT: copyfile() does open(dst, "wb"), which follows links -> no dangling link may sit
+#   at a destination name once the loader starts.
+# NOTE: only top-level names; links nested inside an overwritten directory tree are not checked.
+def _park_dangling(p, sources, overwrite: bool) -> None:
+    """Move dangling links off the names a copy/move is about to create.
+
+    overwrite=False: the renamed link stays as a backup. overwrite=True: it is discarded.
+    Either way it is renamed back if nothing landed on its name.
+    """
+    parked = []
+    for source in sources:
+        target = fs.join(p.dest, fs.basename(source))
+        if target == source or not (fs.islink(target) and is_dangling(target)):
+            continue
+        backup = _safe_path(target)  # target is occupied -> name_, name_0, ...
+        try:
+            os.rename(target, backup)
+        except OSError as error:
+            p.fm.notify(f"could not move dangling symlink aside: {error}", bad=True)
+            continue  # the lexists() resolver still keeps the copy off this link
+        parked.append((target, backup))
+        p.before.add(fs.basename(backup))  # not a pasted entry: the jump must skip it
+        _trace("park dangling target=%r backup=%r", target, backup)
+    if not parked:
+        return
+
+    def settle(_p) -> None:
+        kept = 0
+        for target, backup in parked:
+            try:
+                if not fs.lexists(target):
+                    os.rename(backup, target)  # failed/cancelled: put the link back
+                elif overwrite:
+                    os.unlink(backup)
+                else:
+                    kept += 1
+            except OSError:
+                _LOG.exception("pasteflow: could not settle dangling link %s", backup)
+        if kept:
+            p.fm.notify(f"{kept} dangling symlink(s) kept with a '{SUFFIX}' suffix")
+
+    p.after(settle)
 
 
 class Paste(_paste_core.PasteRequest):
@@ -237,11 +399,39 @@ class Paste(_paste_core.PasteRequest):
         kwargs = dict(self.call)
         if "dest" in kwargs:
             kwargs["dest"] = self.dest
+        staged = _stage_dangling_symlink_targets(self)
+        if staged is None:
+            if swapped:
+                fm.copy_buffer = saved
+            return
+        # WHY: ranger calls make_safe_path(basename) for links, i.e. it checks the process cwd
+        #      with exists(); resolve against dest with lexists() instead -> never EEXIST
+        linking = self.kind in ("symlink", "hardlink") and "make_safe_path" in kwargs
+        if staged or linking:
+            staged_names = {fs.basename(target) for target, _backup in staged}
+            original_safe_path = kwargs.get("make_safe_path") or get_safe_path
+            if original_safe_path is get_safe_path:  # a caller's own resolver wins
+
+                def original_safe_path(name):
+                    return fs.basename(_safe_path(fs.join(self.dest, name)))
+
+            def make_safe_path(name):
+                result = name if name in staged_names else original_safe_path(name)
+                _trace(
+                    "paste symlink safe-name input=%r result=%r staged_names=%r",
+                    name,
+                    result,
+                    sorted(staged_names),
+                )
+                return result
+
+            kwargs["make_safe_path"] = make_safe_path
         _STATE.current = self
         _trace("launch state.current <- paste=%#x", id(self))
         try:
             self.orig(fm, **kwargs)
         finally:
+            _finish_dangling_symlink_targets(staged)
             _trace(
                 "launch original returned paste=%#x loader_seen=%r",
                 id(self),
@@ -564,6 +754,16 @@ def _make_loader_init(orig):
         )
         if p is not None:
             p.loader_seen = True
+            names = ("copy_buffer", "do_cut", "overwrite", "dest", "make_safe_path")
+            given = dict(zip(names, args), **kwargs)
+            if given.get("make_safe_path", get_safe_path) is get_safe_path:
+                given["make_safe_path"] = _safe_path  # also guards suffixed names
+            _park_dangling(
+                p,
+                [f.path for f in given.get("copy_buffer", ())],
+                bool(given.get("overwrite")),
+            )
+            args, kwargs = (), given
         orig(self, *args, **kwargs)
 
     return __init__
@@ -593,6 +793,63 @@ def _make_loader_generate(orig):
     return generate
 
 
+## ALT: re-patch Actions whenever a wrapper is found replaced (on cd / CopyLoader creation).
+##      Benefit: heals a later plugin overwriting Actions.paste*.  Dropped: that was a wrong
+##      diagnosis; the class was never replaced, ranger's console just did not look at it.
+# # WHY: seen in the field: CopyLoader still patched, Actions.paste running unwrapped, so every
+# #      guard was silently skipped.  The culprit is unknown; re-patch and record who it was.
+# # ALT: patch once and trust it (simpler, but the failure is invisible and destructive).
+# # NOTE: a foreign wrapper that keeps __wrapped__ pointing at ours is left alone.
+# def _ours(fn) -> bool:
+#     while fn is not None:
+#         if str(getattr(fn, "__module__", "")).endswith("pasteflow"):
+#             return True
+#         fn = getattr(fn, "__wrapped__", None)
+#     return False
+#
+#
+# def _rearm(reason: str) -> None:
+#     for name in _KINDS:
+#         current = getattr(Actions, name, None)
+#         if current is None or _ours(current):
+#             continue
+#         _LOG.warning(
+#             "pasteflow: rearm Actions.%s (%s), it was %s.%s",
+#             name,
+#             reason,
+#             getattr(current, "__module__", None),
+#             getattr(current, "__qualname__", current),
+#         )
+#         _trace("rearm Actions.%s reason=%s was=%r", name, reason, current)
+#         rhooks.patch(Actions, name, _make_paste_like(name))
+
+
+# WHY: ranger builds its console commands (`:paste`, `:paste_symlink`, `:cut`...) BEFORE loading
+#      plugins, and each keeps the bound method it saw then.  Patching the Actions class never
+#      reaches them, and rc.conf mappings (pl, pp, po, ...) all go through the console.
+# DIAG? no "action enter" trace after a keypress (DEBUG=True) -> this rebinding did not run
+# INVARIANT: every Actions method patched here must be rebound; a same-named Command class
+#      from commands.py is the user's own and is left alone
+# EXTEND: new patched method -> add its name below (paste-likes come from _KINDS)
+def _rebind_commands(fm) -> None:
+    names = [
+        name
+        for name in (*_KINDS, "copy", "cut", "uncut")
+        if "command_function_factory"
+        in getattr(fm.commands.commands.get(name), "__qualname__", "")
+    ]
+    fm.commands.load_commands_from_object(fm, names)
+    _trace("rebound console commands=%s", names)
+
+
+_previous_hook_init = ranger.api.hook_init
+
+
+def _hook_init(fm) -> None:
+    _previous_hook_init(fm)
+    _rebind_commands(fm)
+
+
 def _install() -> None:
     _trace(
         "install begin module=%s file=%s module_obj=%#x rhooks=%s rhooks_obj=%#x "
@@ -617,6 +874,9 @@ def _install() -> None:
         rhooks.patch(Actions, "cut", _make_cut)
         rhooks.patch(CopyLoader, "__init__", _make_loader_init)
         rhooks.patch(CopyLoader, "generate", _make_loader_generate)
+        ranger.api.hook_init = (
+            _hook_init  # rebind console commands once all plugins ran
+        )
     except Exception:
         _trace("install exception module=%s", __name__)
         _LOG.exception("pasteflow: wrappers not installed")

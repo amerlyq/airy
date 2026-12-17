@@ -518,6 +518,19 @@ def _run_isolated_case():
         assert fs.realpath(destination) == source
         assert (not os.path.isabs(os.readlink(destination))) is relative
         assert not any(".vdsym-dangling-" in name for name in os.listdir(d2))
+    # Guard uses the same basename Ranger passes to make_safe_path, even if it differs from path.
+    source = fs.join(d1, "a", "clip_01m12s0.mp4")
+    destination = fs.join(d2, "clip-title.mp4")
+    w(source)
+    os.symlink(fs.join(d2, "missing", "clip-title.mp4"), destination)
+    entry = Entry(source)
+    entry.basename = "clip-title.mp4"
+    fm = newfm(fs.join(d1, "a"))
+    fm.copy_buffer = {entry}
+    fm.thistab.path = d2
+    fm.thisdir.path = d2
+    fm.paste_symlink()
+    assert fs.islink(destination) and fs.realpath(destination) == source
     # outside the VD roots: only clips are checked
     o = fs.join(outside, "x.mp4")
     w(o)
