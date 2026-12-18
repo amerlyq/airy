@@ -19,6 +19,10 @@ import time
 from collections.abc import Callable, Sequence
 from os import path as fs
 
+from fmops.symlink import duplicate_link_note as _duplicate_link_note
+from fmops.symlink import link_targets_path as _link_targets_path
+from fmops.symlink import same_link_target as _same_link_target
+from integ.clipboard import copy_text_with_status
 from ranger.config.commands import delete as _default_delete
 from ranger.config.commands import rename as _default_rename
 from ranger.config.commands import trash as _default_trash
@@ -26,16 +30,11 @@ from ranger.ext.shell_escape import shell_quote
 from vdbm import guard as _guard_core
 from vdbm import move_transaction as _move_core
 from vdbm.clip_names import find_clip_siblings as find_clips
-from integ.clipboard import copy_text_with_status
-from fmops.symlink import (
-    duplicate_link_note as _duplicate_link_note,
-    link_targets_path as _link_targets_path,
-    same_link_target as _same_link_target,
-)
 
 try:  # ranger imports plugins as `plugins.<name>` with the confdir on sys.path
     from plugins import pasteflow, rhooks
     from vdbm import config as C
+
     from . import dangling as _dang
     from . import symlink as _core
     from .util import (
@@ -51,6 +50,7 @@ except ImportError:  # fallback: the plugin files somewhere on PYTHONPATH
     import pasteflow
     import rhooks
     from vdbm import config as C
+
     from . import dangling as _dang
     from . import symlink as _core
     from .util import (
@@ -232,7 +232,12 @@ def _guard_move(
             if ans in ("U", "R"):
                 done_all(ans)
             elif ans in ("y", "Y"):
-                _dang._acknowledge(hit.link for hit in hits)
+                ## ALT: unconditional _dang._acknowledge(hit.link for hit in hits) -- "y" was
+                ##      taken as "I know these dangle": no dashboard entry, no notification.
+                ##      Dropped: "y" is also just the way to proceed; links must stay listed.
+                # TROUBLESHOOT: no /t/dangling after a move -> C.ACK_LEFT_LINKS is True
+                if getattr(C, "ACK_LEFT_LINKS", False):
+                    _dang._acknowledge(hit.link for hit in hits)
                 done_all("y")
             else:
                 if ans in ("n", "N"):
@@ -617,6 +622,8 @@ def _guard_moves(p, proceed) -> None:
                 job = _MoveJob(fm, moves, active, hits)
                 if not job.stage():
                     return
+        # WHY: with policy y/"" no job runs; the monitor still has to look once the files moved
+        p.after(lambda _p: _dang._arm())
         if job:
             p.after(lambda _p: job.finish())
         if leave_job:  # after the move job, as the old _JobGroup(job, leave_job) did

@@ -139,7 +139,13 @@ DANGLING_QUIET = 30.0
 
 # Ask about symlinks / clips right at :cut (dd) so the answer is known before you move on.
 # False: ask only at paste (pp).
-PROMPT_ON_CUT = True
+## ALT: PROMPT_ON_CUT = True -- the answer is known before you move on, but update/replace
+##      cannot be applied before the destination is known, and the prompt blocks cd-ing there.
+PROMPT_ON_CUT = False
+
+# "y" (leave links) at a move prompt: True = the links that will dangle are "knowingly left",
+# i.e. NOT reported by the dangling monitor / /t/dangling dashboard; False = still reported.
+ACK_LEFT_LINKS = False
 
 # Scan for links in a background thread: "scanning..." shows at once, the prompt follows when
 # the scan is done (a slow / remote root no longer freezes ranger at dd or pp).
