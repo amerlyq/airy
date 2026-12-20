@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+tar --zstd --exclude='__pycache__' --exclude='*.pyc' -cvf /t/ranger.tar.zst colorschemes/ doc/*.md plugins/ src/ tests/ pyproject.toml qa rc.conf rifle.conf run scope.sh

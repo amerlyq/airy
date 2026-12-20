@@ -40,6 +40,12 @@ _LOG = logging.getLogger("ranger.vdsym")
 
 HOOKS = rhooks.shared("vdsym.hooks", lambda: {"preflight": {}, "cd": {}, "warm": {}})
 _ROTATIONS = rhooks.shared("vdsym.rotations", dict)
+# STICKY: id(fm) -> (landed path, needle names). A rotating jump from the cursor basename ("b")
+#   lands on a DIFFERENT name (link `some` -> `6-some.mp4`); the next press would then search the
+#   new basename and leave the cycle. While the cursor still sits where we landed, reuse the
+#   old needles. Any cursor move (= "pressed anything else") invalidates it by path mismatch.
+# ALT: key it on ranger's keybuffer/last-command instead -- more precise, but needs a ranger hook.
+_STICKY = rhooks.shared("vdsym.sticky", dict)
 
 
 def hook(kind: str, key: str, fn) -> None:
@@ -199,7 +205,13 @@ class vdsym(Command):
                 return []
             return [fs.basename(line) for line in clipboard.splitlines()]
         if "b" in flags:
-            return [self.fm.thisfile.basename] if self.fm.thisfile else []
+            cursor = self.fm.thisfile
+            if not cursor:
+                return []
+            kept = _STICKY.get(id(self.fm))
+            if kept and flags & {"r", "B"} and _norm(kept[0]) == _norm(cursor.path):
+                return list(kept[1])  # continue the cycle begun from the original name
+            return [cursor.basename]
         if "y" in flags:
             return [entry.basename for entry in self.fm.copy_buffer]
         return []
@@ -449,6 +461,10 @@ class vdsym(Command):
         )
         _ROTATIONS[id(self.fm)] = state
         self.fm.select_file(target)
+        if rotate and "b" in flags:
+            _STICKY[id(self.fm)] = (target, self._names())
+        else:
+            _STICKY.pop(id(self.fm), None)
         if "o" in self._args()[0]:
             self.fm.move(right=1)
         if alternatives > 1:

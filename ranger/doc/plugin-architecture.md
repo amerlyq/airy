@@ -20,7 +20,7 @@ sorting, xattr, linemodes, and clipboard commands share one file per function fa
 | `diff_frontend.py` | Adds `:df`, selecting files across tabs and constructing comparison commands/fallbacks. | `fmops.diff`; Ranger tabs, command execution, and duration groups. |
 | `directory_signal_scope.py` | Restricts Ranger directory signal callbacks to paths matching the changed local setting. | Ranger `Directory` signal patch. |
 | `enca_deca.py` | Adds encrypt/compress and decrypt/decompress commands, selection handling, and clipboard prompts. | Pipeline stages and transport encoding: `integ.archive`; byte clipboard calls: `integ.clipboard`. |
-| `flash_changes.py` | Fades changed or pasted browser entries and controls redraw/animation polling. | Filesystem snapshot: `fmops.paste.directory_signature`; Ranger color/UI hooks. |
+| `flash_changes.py` | Fades changed or pasted browser entries, controls redraw/animation polling, and adds `:select_flashing` (select/filter/step through the last flashed set). | Filesystem snapshot: `fmops.paste.directory_signature`; flashed-set history and option rules: `fmops.flash`; Ranger color/UI hooks. |
 | `gen_maps_and_opts.py` | Loads user path aliases and generates Ranger key maps during initialization. | Alias parsing/order: `fmops.navigation`; Ranger startup and console commands. |
 | `history_navi.py` | Distinguishes normal steps from jumps, records per-tab history, and patches Ranger navigation/title display. | History transition rule: `fmops.history`. |
 | `image_preview_imv2.py` | Synchronizes Ranger selection and imv navigation, with process/socket lifecycle management. | IPC commands, image classification, and batching: `integ.imv_ipc`. |
@@ -35,7 +35,7 @@ sorting, xattr, linemodes, and clipboard commands share one file per function fa
 | `rprofile.py` | Adds `:rprofile` commands for cProfile and line-trace capture/reporting. | `integ.ranger_profiling`. |
 | `scaffold.py` | Adds scaffold add/remove commands, sort priority, color contexts, and startup key maps. | Path-list persistence: `fmops.scaffold`. |
 | `sorting.py` | Registers birth-time, suffix, reverse-name, name-length, and change-time sort keys. | Adapts the shared `fmops.sorting` algorithms. |
-| `treefilter.py` | Adds async fd/rg tree filters, process handling, Ranger directory patches, and undo. | Search planning/session rules: `integ.treefilter`. |
+| `treefilter.py` | Adds async fd/rg tree filters, process handling, Ranger directory patches, and `:tfilter_undo` (depth/selection/all/update/flatten). | Search planning, session, undo-window and flat-walk pruning rules: `integ.treefilter`. |
 | `unused/hide_files.py` | Optional patch that hides selected system directories unless Ranger's hidden-file view is enabled. | Ranger `accept_file` integration. |
 | `vdlinks/` | Groups Ranger adapters for symlink search/replacement, dangling-link monitoring, guarded moves/deletes/pastes, and their shared recovery, prompt, and loader callbacks. Exports `:vdsym`, `:dangling`, `:delete`, `:trash`, and `:rename`. | `symlink.py`, `dangling.py`, `guard.py`, and `util.py` adapt `vdbm.symlink_index`, `vdbm.query`, `vdbm.dangling`, `vdbm.guard`, `vdbm.move_transaction`, `fmops.symlink`, and `fmops.prompt`. |
 | `vdmedia/` | Groups clip sorting/display, duration sorting/linemodes, and cumulative-size commands. Exports `:group_clips`, `:clip_sorting`, `:view_duration`, and `:dcsize`. | `clips.py`, `duration.py`, and `size.py` adapt `vdbm.clip_names`, `vdbm.vdprobe`, `vdbm.duration`, and `vdbm.tree_size`. |

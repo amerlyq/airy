@@ -9,7 +9,11 @@ from collections.abc import Sequence
 _TOKEN = r"(?:\d+m\d+s\d+|v\d+|prev\d+)"
 # FIXME! _V32_RE = re.compile(r"(?:^|_)v32(?:_|$)")
 CLIP_SUFFIX_PATTERN = _TOKEN + "(?:_" + _TOKEN + ")*"
-CLIP_SUFFIX = re.compile(CLIP_SUFFIX_PATTERN + r"$")
+# BUG:FIX: token must follow "_" -- else "x-hmv2", "w40uv489", "imv2" match "v2"/"v489"
+#   and non-clips get clip decoration ("· "). Same boundary as find_clip_siblings; a bare "v2"
+#   (no source stem before it) is not a clip either.
+# ALT: bare `CLIP_SUFFIX_PATTERN + "$"` -- unanchored at the left, matches any trailing "v\d+".
+CLIP_SUFFIX = re.compile(r"(?<=_)" + CLIP_SUFFIX_PATTERN + r"$")
 _CLIP_SUFFIX = CLIP_SUFFIX_PATTERN
 
 

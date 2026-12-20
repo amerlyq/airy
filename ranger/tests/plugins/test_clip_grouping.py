@@ -88,3 +88,18 @@ def test_sort_work_is_linearithmic_for_large_synthetic_directories():
     started = time.perf_counter()
     sort(directory)
     assert time.perf_counter() - started < 3
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "x-view-hmv2",
+        "g9u-imv2",
+        "image_preview_imv2.py",
+        "some-worker-w40uv489",
+        "v2.mp4x",
+    ],
+)
+def test_names_merely_ending_in_clip_like_text_are_not_clips(name):
+    # BUG regression: token must follow "_" (or start the name), not any trailing "v\d+"
+    assert grouping.clip_source(entry(name)) is None

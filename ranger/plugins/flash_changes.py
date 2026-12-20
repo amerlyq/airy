@@ -13,10 +13,12 @@ import os
 import time
 import types
 
+from ranger.api.commands import Command
 from ranger.gui import color as ranger_color
 from ranger.gui import colorscheme as ranger_colorscheme
 from ranger.gui import ui as ranger_ui
 from ranger.gui.widgets import browsercolumn
+from fmops.flash import FlashHistory, parse_select, pick_next
 from fmops.paste import directory_signature as _signature
 
 try:
@@ -41,6 +43,14 @@ _STATE = rhooks.shared(
     ),
 )
 _CONTEXTS = tuple("flash_step_%d" % i for i in range(STEPS))
+
+
+def _history() -> FlashHistory:
+    """Flashed-set history (for :select_flashing); created lazily so a state object that
+    survived a plugin reload from an older version still gets one."""
+    if not hasattr(_STATE, "history"):
+        _STATE.history = FlashHistory()
+    return _STATE.history
 
 
 def _stage(path: str, now: float) -> int | None:
@@ -173,6 +183,7 @@ def _start(directory: str, names) -> None:
         _STATE.stages.pop(path, None)
         paths.add(path)
     _STATE.pending.pop(directory, None)
+    _history().record(directory, paths, now)
     _refresh(paths)
 
 
@@ -246,3 +257,64 @@ rhooks.patch(ranger_colorscheme.ColorScheme, "get", _blend_color)
 rhooks.patch(ranger_ui.UI, "set_load_mode", _make_load_mode)
 pasteflow.guard("flash_changes", _guard, 1000)
 rhooks.on_tick("flash_changes", _tick)
+
+
+class _FlashedFilter:
+    """Filter-stack entry: only the given paths (`:select_flashing -f`); -F removes it."""
+
+    def __init__(self, paths):
+        self.paths = frozenset(paths)
+
+    def __call__(self, entry):
+        return entry.path in self.paths
+
+    def __str__(self):
+        return "flashed: %d" % len(self.paths)
+
+
+class select_flashing(Command):
+    """:select_flashing [-s|-f|-F|-n] [-h<0..9>]
+
+    -s  (default) select the entries that flashed last (replaces the selection)
+    -f  filter the view to them      -F  remove that filter
+    -n  jump to the next one (with <count>: to the count-th one)
+    -hN use the set N flashes ago (0 = last); <count> before default -s does the same
+    """
+
+    def execute(self):
+        fm, directory = self.fm, self.fm.thisdir
+        try:
+            spec = parse_select(self.args[1:], self.quantifier)
+        except ValueError as e:
+            return fm.notify("select_flashing: %s" % e, bad=True)
+        if spec.action == "unfilter":
+            directory.filter_stack[:] = [
+                f for f in directory.filter_stack if not isinstance(f, _FlashedFilter)
+            ]
+            directory.refilter()
+            return fm.ui.redraw_main_column()
+        paths = _history().get(directory.path, spec.back)
+        if paths is None:
+            return fm.notify("select_flashing: nothing flashed here", bad=True)
+        if spec.action == "filter":
+            directory.filter_stack[:] = [
+                f for f in directory.filter_stack if not isinstance(f, _FlashedFilter)
+            ] + [_FlashedFilter(paths)]
+            directory.refilter()
+            return fm.ui.redraw_main_column()
+        if spec.action == "next":
+            cursor = directory.pointed_obj.path if directory.pointed_obj else None
+            target = pick_next(
+                [f.path for f in directory.files or ()], paths, cursor, self.quantifier
+            )
+            if target is None:
+                return fm.notify("select_flashing: flashed files not in view", bad=True)
+            return fm.select_file(target)
+        directory.mark_all(False)
+        hit = [f for f in directory.files or () if f.path in paths]
+        for item in hit:
+            directory.mark_item(item, True)
+        fm.ui.redraw_main_column()
+        fm.notify(
+            "select_flashing: %d/%d selected" % (len(hit), len(paths)), bad=not hit
+        )
