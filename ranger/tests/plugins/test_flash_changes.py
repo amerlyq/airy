@@ -79,3 +79,34 @@ def test_select_flashing_selects_filters_and_steps_through_last_flashed_set(
 
     _run(fm, "select_flashing -n")  # cursor on a: first flashed after it
     assert jumped == ["/d/c"]
+
+
+def test_scan_skips_console_typing_unwatched_dirs_and_rate_limits(
+    monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    watched, left = str(tmp_path / "w"), str(tmp_path / "left")
+    (tmp_path / "w").mkdir()
+    (tmp_path / "left").mkdir()
+    ui = SimpleNamespace(console=SimpleNamespace(visible=True))
+    tab = SimpleNamespace(path=watched)
+    fm = SimpleNamespace(tabs={1: tab}, thistab=tab, ui=ui)
+    state = flash_changes._STATE
+    monkeypatch.setattr(state, "fm", fm)
+    monkeypatch.setattr(state, "next_scan", 0.0, raising=False)
+    monkeypatch.setattr(state, "snapshots", {left: {}})
+    calls = []
+    monkeypatch.setattr(flash_changes, "_signature", lambda d: calls.append(d) or {})
+    monkeypatch.setattr(flash_changes, "MODE", "any")
+
+    flash_changes._scan()
+    assert (
+        calls == [] and left not in state.snapshots
+    )  # console open: no scandir at all
+
+    ui.console.visible = False
+    flash_changes._scan()
+    assert calls == [watched]  # only the dir a tab shows
+    flash_changes._scan()
+    assert calls == [watched]  # inside SCAN_INTERVAL: no rescan per keypress

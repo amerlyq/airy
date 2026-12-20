@@ -32,6 +32,13 @@ MODE = "any"  # VIZ=<any|pasted|none>
 STYLE = "steps"  # VIZ=<steps|blink>
 COLORS = "override"  # VIZ=<override|blend|reverse>
 DURATION = 0.4  # all fade steps complete in under one second
+# PERF: ranger calls rhooks ticks from Loader.work() on EVERY main-loop pass, i.e. every keypress
+#   (typing/pasting into ":" included), not "every ~2 s". Each _scan() lstat()s every entry of every
+#   watched dir (~100 ms per 50k entries), so keystrokes got slower with every big dir visited.
+SCAN_INTERVAL = 0.5  # s: minimum gap between scans (change latency <= this + idle poll)
+SCAN_DUTY = (
+    0.05  # scans may take at most this share of wall time: next gap >= cost / SCAN_DUTY
+)
 # PALETTE = (226, 220, 214, 208)
 PALETTE = (226, 214, 208, 130)  # xterm-256 yellow-orange ramp, bright to dark
 STEPS = len(PALETTE)
@@ -195,7 +202,18 @@ def _scan() -> None:
         return
     _STATE.fm = fm
     paths = {tab.path for tab in fm.tabs.values() if getattr(tab, "path", None)}
-    paths.update(_STATE.snapshots)
+    # PERF:FIX: forget dirs no tab shows anymore (was: paths.update(_STATE.snapshots), which kept
+    #   re-scanning EVERY dir ever visited -- VD roots with 10^5 entries -- on every keypress).
+    # ALT: `paths.update(_STATE.snapshots)` -- also notices changes in dirs left behind, but they
+    #   flash only if you come back, and a fresh snapshot then is the better baseline anyway.
+    for stale in set(_STATE.snapshots) - paths:
+        del _STATE.snapshots[stale]
+    now = time.monotonic()
+    if now < getattr(_STATE, "next_scan", 0.0):
+        return
+    console = getattr(fm.ui, "console", None)
+    if getattr(console, "visible", False):
+        return  # typing in ":" -- nothing to animate, never add latency per key
     for directory in paths:
         current = _signature(directory)
         previous = _STATE.snapshots.get(directory)
@@ -209,6 +227,8 @@ def _scan() -> None:
             if directory == fm.thistab.path and changed:
                 _start(directory, changed)
         _STATE.snapshots[directory] = current
+    cost = time.monotonic() - now
+    _STATE.next_scan = now + max(SCAN_INTERVAL, cost / SCAN_DUTY)  # slow dirs back off
     for tab in fm.tabs.values():
         directory = getattr(tab, "path", None)
         if directory == fm.thistab.path and directory in _STATE.pending:

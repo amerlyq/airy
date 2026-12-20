@@ -1,5 +1,5 @@
-2026-12-20-Sun-W50
-==================
+2026-12-20-Sun-W50 #1
+=====================
 
 I'll unpack the archive and read the treefilter, flash_changes and clips plugins first.
 
@@ -49,3 +49,41 @@ Nothing was tried inside a live ranger session. The fixes are covered by tests a
 ## Risks
 - **Walk wrapper:** the pruned-walk wrapper around `ranger_directory.walklevel` can be dropped if `cmds/view.py` reloads after it (marked `ALT:BUG` in the code).
 - **Old code:** the old `tfilter_undo.execute` body is kept commented under `## ALT:`.
+
+
+2026-12-20-Sun-W50 #2
+=====================
+
+    OLD:BUG:PERF: in ranger with all my plugins cmdline input (typing or pasting to ":...") becomes very very slow after some time,
+        or after specifically accessing VD roots and some of the plugins functionality. Find root cause and fix it.
+
+I'll start by listing everything that runs on each keypress while the console is open, which is the rhooks tick handlers and any console/UI patches.
+
+`loader.work()` runs on every iteration of the main loop, so every `rhooks.on_tick` handler runs once per keystroke, not every ~2 s as the rhooks docstring says. Now the two tick handlers.
+
+I think the cause is `flash_changes._scan` running on every keypress, and I've fixed it in `ranger-fixes.patch`, which now holds all earlier fixes plus this one. The new test passes, and the full suite shows only the same 6 sandbox failures as before. I haven't confirmed the speedup in your live ranger.
+
+```
+keypress → Loader.work() → rhooks ticks (every main-loop pass, NOT "every ~2 s")
+  └ flash_changes._scan (MODE="any")
+      └ scandir + lstat of every entry in EVERY dir in tabs ∪ _STATE.snapshots
+          └ snapshots never pruned → every dir ever visited is rescanned per key
+```
+
+- **Cost:** one 50k-entry dir takes about 96 ms to scan on a warm cache. Every VD root you browse adds that to each keystroke, which is why it degrades with use and after touching VD roots. Pasting into `:` repeats it per character.
+- **Not the cause:** the `vddangling` tick is cheap (a deadline compare).
+
+## Fix (`plugins/flash_changes.py`)
+- `_scan` does nothing while the `:` console is visible.
+- Snapshots are pruned to dirs that a tab shows.
+- Scans are rate-limited to one per 0.5 s (`SCAN_INTERVAL`).
+- The next gap is at least `cost / 0.05` (`SCAN_DUTY`), so slow or remote dirs back off to about 5% of wall time.
+- Flash latency for external changes becomes up to about 0.5 s plus the idle poll.
+- Changes in a dir you left no longer flash when you come back, since the snapshot is now fresh on return. The old line is kept as an `## ALT` comment.
+
+## Test and caveat
+The new test checks no scandir while the console is open, no scan of unwatched dirs, and no rescan inside the interval.
+
+If it is still slow after this, run `:rprofile` while typing in `:`. I haven't audited `pasteflow` or the other `rhooks.on_tick`/`on_cd` handlers, and that profile would point at any remaining cause.
+
+The `rhooks.py` docstring still says ticks fire "≥ every ~2 s while idle". That is misleading, so tell me if you want it corrected.
