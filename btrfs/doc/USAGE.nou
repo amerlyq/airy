@@ -94,3 +94,38 @@ Re-balance btrfs inodes i.e. "No space left on device" in mounted chroot
     $ sudo btrfs balance start -v -dusage=0 /mnt/btrfs_pool2
   FS is so full it can't rebalance -- see last tip with additional flash drive
     REF: http://marc.merlins.org/perso/btrfs/post_2014-05-04_Fixing-Btrfs-Filesystem-Full-Problems.html
+
+
+==================
+
+1h10m 2026-12-20-Sun-W50
+  [X] 23:20 1h10m CFG #maint:disk : no space on /root / little btrfs space on /data ⌇⡫⠨⢚⢎
+    $ sudo btrfs fi show /
+    $ sudo btrfs fi usage /
+    $ sudo btrfs balance start -dusage=70 /
+    $ sudo fstrim -v /
+    $ find ~/.snapshots -mindepth 1 -maxdepth 1 -type d -execdir sudo btrfs property set {}/snapshot ro false \;
+    $ du -sh */snapshot/home/user/mmc
+    ---
+    [_] MAYBE: make subvolume?
+      $ /d/airy/snapper/run-table
+      74.28MB  /home/user/.local/share/qutebrowser/webengine/Favicons
+        1.23G /home/user/.local/share/qutebrowser/webengine
+    ---
+    $ docker volume inspect $(docker volume ls -q) --format '{{.CreatedAt}}  {{.Name}}' | sort
+    $ sudo systemctl stop docker docker.socket containerd
+    $ docker volume ls -q | grep -vx 'airydev-data' | xargs -r docker volume rm
+    $ sudo bash -c '
+      shopt -s nullglob
+      for sub in /var/lib/docker/btrfs/subvolumes/*; do
+        btrfs subvolume delete "$sub"
+      done
+      rm -rf /var/lib/docker/image/btrfs/*
+      rm -rf /var/lib/docker/buildkit/*
+      rm -rf /var/lib/docker/builder/*
+      rm -rf /var/lib/docker/containers/*
+      rm -rf /var/lib/containerd/io.containerd.snapshotter.v1.btrfs/*
+      rm -rf /var/lib/containerd/io.containerd.metadata.v1.bolt/*
+    '
+    $ sudo systemctl start containerd docker
+    $ sudo ls -la /var/lib/docker/btrfs/subvolumes /var/lib/docker/image/btrfs
