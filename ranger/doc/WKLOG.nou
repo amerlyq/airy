@@ -157,3 +157,54 @@
     ga3 [X] 03:20 15m BUG: when you do fm.cd() (or select_file?) -- parent dir cursor in miller still points whatever it was on before
       e.g. continues to point to /t/delsome inof /t/bnm
       ga3 [*] BUG: jumping to dashboard messes up back-n-forth history, cutting it short
+
+
+2h20m 2026-12-20-Sun-W50
+  [X] 20:10 ⁂ 2h20m Qs DEV !ranger ⌇⡫⠨⢘⠒
+    [X] 20:10 50m Qs
+      [•] ADD: ":tfilter_undo -f/-F" to flatten and unflatten remaining entries after filtering
+        (instead of very slow :flat_inode applied to everything)
+      [_] ADD: ":tfilter_undo -u" to directly update/refresh current filtered list
+        without loading full dir contents just to filter it again
+      [_] CHG/ADD: ":tfilter_undo -dr" which will undo not only current dir, but also all dirs under it recursively
+        - ":tfilter_undo -A" -- to cancel all treefilter in this instance irrelevant to location
+        - ":tfilter_undo -a" -- should undo all children and parent dirs (but no further than current treefilter boundary)
+        - ":tfilter_undo" or ":tfilter_undo -d0" -- undo current dir (no args = current dir = level-0)
+        - ":tfilter_undo -d1" (or any other number [1..9]) -- undo current dir and one or more levels deep recursively
+        - ":tfilter_undo -s" (combinable with others) -- undo should apply to selection instead of whole current dir
+          (so -d1 or -dr will be applied to selected dirs down, but not to the currently viewed dir,
+          -a will ignore -s, and -d0 most likely will do nothing unless there is a sane usecase you see)
+      [•] ADD: ":select_flashing [-s/-f/-F/-n]" -- to select "-s" (default when no args) the set of files which had flashed last (mapped to <p v>)
+        USE-CASE: to select all pasted files to immediately add tag to them, or to cut them (to move into another place)
+        [_] ALSO: with "-f/-F" you should also filter/unfilter view to only show those flashed files in the dir. (mapped to <p V> and <p u>)
+        [_] ALSO: with "-n" you should jump to the next file (or ranger mapping <count>-th file) in flashed set of entries (mapped to <c n v>)
+        [_] ALSO:(if you need only very little code): make ":select_flashing -h1" ([0..9]) to select historical set
+          of previously flashed files (also can be activated by <count> before default ":select_flashing [-s]" command)
+      gbj [•] !ranger CHECK:FIXME: non-clips are also wrongly marked with "· " too:
+        * /*-view2
+        * /d/miur/&g/ranger/g9u-imv2
+        * /d/airy/ranger/plugins/image_preview_imv2.py
+        * /d/.../some-worker-w40uv489
+      gc1 [•] CHECK: don't cycle through names which aren't exactly matched
+        e.g.BUG: 2026-hmv/6-some.mp4 can't jump to next "some" by which you come here, breaking cycling
+        [?] OR:BET?(if code footprint will be very small): keep needle from when you first pressed <c s> for next <c s> too (until you press anything else)
+    [X] 00:30 15m OLD:BUG:PERF: in ranger with all my plugins cmdline input (typing or pasting to ":...") becomes very very slow after some time,
+      or after specifically accessing VD roots and some of the plugins functionality. Find root cause and fix it.
+      $ interdiff -p1 /_dld/ranger-fixes{1,}.patch | patch -p1
+       HACK: apply additional changes to patch
+        $ interdiff -p1 old.patch new.patch | patch -p1
+        # OR: revert and apply again: $ patch -p1 -R < old.patch && patch -p1 < new.patch
+      INFO:FIXED: malformed patch at line ...
+        $ rediff new.patch > fixed.patch
+    [X] 03:10 40m Qs=claude BUG: make "map  w  console -p3 zs  %%s" mapping work for multiple
+      \ files with spaces -- without dumping list of all these files directly into console
+      [•] CHECK:
+    [X] 03:50 10m Qs=codex FIX ranger ./qa test
+    [X] 04:00 25m FIX ./qa itself:
+      1) make it always reformat by ruff.
+      2) Always fix fixable lints.
+      3) run basedpyright and autofix what's possible.
+      4) simplify pytest output to produce as little as possible output tokens
+        (beside some progress dots or percentage -- to see progress myself) and
+        only produce necessary lines for you to fix bug without noise.
+      5) port pyproject.toml_ tools to either pyproject.toml or ./qa to use same set of strict checks/lints/etc.
