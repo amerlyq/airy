@@ -65,6 +65,7 @@ fi
 
 if DockerActive "$cnm"; then
   docker ps
+  # -w "$wkdir"
   exec docker exec -it "$cnm" /bin/bash
   exit 13
 fi
@@ -98,6 +99,7 @@ if [[ ${update:+x} ]] || [[ $stmp -ot $here/aider.conf.yml ]] || [[ $stmp -ot $h
     docker volume create "$vnm"
   fi
   # --mount=type=bind,"src=$here/opencode.jsonc,dst=/boot/opencode.jsonc,ro=true" \
+  # MAYBE: over-mount sessions storage to be persistent outside the volume
   docker run -ti --rm \
     --mount=type=bind,"src=$here,dst=/boot,ro=true" \
     --mount=type=volume,"src=$vnm,dst=/home/user,ro=false" \
@@ -117,8 +119,9 @@ fi
 [[ -d ${1-} ]] && cd "$1"
 # repodir="/d/${PWD##*/}"
 wkdir=$PWD
-repodir=$(git rev-parse --show-toplevel 2>/dev/null || echo "$wkdir")
-# subdir=$(git rev-parse --show-prefix)
+# BAD:(resolves symlinked repo): repodir=$(git rev-parse --show-toplevel 2>/dev/null || echo "$wkdir")
+# OR: subdir=$(git rev-parse --show-prefix); repodir=${wkdir%"/${subdir%/}"}
+repodir=$(cdup=$(git rev-parse --show-cdup) && cd -L "./${cdup}" && pwd -L)
 
 # cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || true
 # cat /proc/sys/user/max_user_namespaces
@@ -161,7 +164,6 @@ rargs=(\
   --log-opt=mode=non-blocking
   --log-opt=max-buffer-size=16MiB
 
-  --mount=type=bind,"src=$repodir,dst=$repodir,ro=false,bind-propagation=rslave"
   --mount=type=volume,"src=$vnm,dst=/home/user,ro=false"
   # --mount=type=tmpfs,"dst=/tmp,tmpfs-mode=1777,tmpfs-noexec=false"
   --tmpfs=/tmp:exec,mode=1777
@@ -201,6 +203,22 @@ rargs=(\
   --env=TERM=tmux-256color
 )
 
+if [[ $wkdir -ef $repodir ]]; then
+  # CASE:(repo root): mount whole repo read-write
+  rargs+=(
+    --mount="type=bind,src=$repodir,dst=$repodir,ro=false,bind-propagation=rslave"
+  )
+else
+  # CASE:(repo subdir): mount repo read-only, then punch rw holes for .git and $wkdir
+  gitdir=$(cd -L "$repodir" && git rev-parse --git-common-dir)
+  [[ $gitdir == /* ]] || gitdir="$repodir/$gitdir"
+  rargs+=(
+    --mount="type=bind,src=$repodir,dst=$repodir,ro=true,bind-propagation=rslave"
+    --mount="type=bind,src=$gitdir,dst=$gitdir,ro=false,bind-propagation=rslave"
+    --mount="type=bind,src=$wkdir,dst=$wkdir,ro=false,bind-propagation=rslave"
+  )
+fi
+
 
 case ${0##*/}
 in aic)
@@ -213,7 +231,7 @@ in aic)
 
     --mount=type=bind,"src=/usr/lib/python3.14/site-packages/ranger,dst=/usr/lib/python3.14/site-packages/ranger,ro=true"
   )
-  [[ $(realpath "$repodir") == $(realpath /d/airy) ]] || rargs+=(
+  [[ $repodir -ef /d/airy ]] || rargs+=(
     --mount=type=bind,"src=/d/airy/ranger,dst=/d/airy/ranger,ro=true,bind-propagation=rslave"
   )
 
