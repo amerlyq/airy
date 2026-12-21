@@ -87,3 +87,44 @@ The new test checks no scandir while the console is open, no scan of unwatched d
 If it is still slow after this, run `:rprofile` while typing in `:`. I haven't audited `pasteflow` or the other `rhooks.on_tick`/`on_cd` handlers, and that profile would point at any remaining cause.
 
 The `rhooks.py` docstring still says ticks fire "≥ every ~2 s while idle". That is misleading, so tell me if you want it corrected.
+
+
+2026-12-20-Sun-W50 #3
+=====================
+
+Checking the real ranger source for `execute_command`, `substitute_macros` and `shell`'s flag parsing.
+
+Verifying against ranger 1.9.4 found that my earlier fix wouldn't work. I'm installing pytest and running the new tests now.
+
+The failure is in my test, not the plugin: the `'<%s>'` printf format was itself expanded as a macro. I'll escape it as `%%s`.
+
+My previous version would not have fixed the bug. I checked against ranger 1.9.4 source, and both updated files are in the cards. All 10 tests pass, including an end-to-end run through real zsh.
+
+**What was wrong**
+- `execute_console` pre-expands macros in `cmd.line` before `execute()` runs, unless `resolve_macros = False`.
+- For a plain `Command` that expansion is unescaped, so `a b` and `c` arrive as `a b c`. That was the real bug.
+- My earlier claim (`shell` re-expanding `%s` inside the quoted string) was also true, but it was secondary.
+
+**The fix**
+- `zs.resolve_macros = False`, so `%s` stays literal until `execute()`.
+- `execute()` then calls `substitute_macros(escape=True)` once and `execute_command(argv, flags=...)` with a list.
+
+**Checked against ranger source**
+- `execute_command` just calls `run(cmd, **kw)`. A list means `shell=False`, and `flags` is a letters string, so my use was correct.
+- `shell` actually takes one flag token (`-pw`). My join handles both `-pw` and `-p -w`.
+- `ValueError` on macro failure (e.g. `%f` with no file) is now caught and sent to `notify`.
+
+**Tests**
+- The old test is kept commented as `## ALT`, since it asserted the superseded `execute_console("shell ...")` call.
+- New tests cover:
+  - flag forwarding
+  - an empty command
+  - a regression guard on `resolve_macros`
+  - the real `execute_console` path with spaces, a quote and `$(...)` in file names
+  - `%%` escaping
+  - macro failure
+  - real zsh: one argv item per file
+
+**Gotchas**
+- Any literal `%s` in your command now expands, e.g. `printf '<%s>'` needs `%%s`.
+- Tests assume `plugins.zsh_aliases` is importable and `ranger` is installed.
