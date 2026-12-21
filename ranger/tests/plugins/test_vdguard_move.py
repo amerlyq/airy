@@ -170,6 +170,7 @@ def _run_isolated_case():
     M.vdsym.data_roots = (d1, d2)
     M.C.DASHBOARD_ROOT = fs.join(base, "bnm")
     M.C.RECOVERY_LOG = fs.join(base, "state/moves.log")
+    M.C.PROMPT_ON_CUT = True  # full_cycle answers the cut-time prompt
     M._cache.warmed = True
 
     def w(p):

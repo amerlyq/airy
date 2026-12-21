@@ -158,21 +158,21 @@ def _run_isolated_case():
     os.unlink(os.path.join(view, "gone.mp4"))
     dang._mon.known = set()
 
-    # ---- guard: cut with prompt at cut time (U = update links), paste into sub ---- #
+    # ---- guard: cut without prompt; ask at paste (U = update links) ---- #
     d = goto(data)
     point(d, "x.mp4")
     con.answers[:] = ["U"]
     fm.cut()
     pump(fm)
-    ok(
-        any("2 symlinks" in a and "cut?" in a for a in con.asked),
-        "cut prompts about 2 symlinks",
-    )
-    ok(guard._POLICY.get(f1) == "U", "policy U remembered")
+    ok(not con.asked, "cut does not prompt")
     sub = os.path.join(data, "sub")
     goto(sub)
     fm.paste()
     pump(fm)
+    ok(
+        any("2 symlinks" in a and "move?" in a for a in con.asked),
+        "paste prompts about 2 symlinks",
+    )
     new = os.path.join(sub, "x.mp4")
     ok(os.path.exists(new) and not os.path.exists(f1), "file moved")
     l = os.path.join(view, "x.mp4")
@@ -188,14 +188,28 @@ def _run_isolated_case():
     )
     ok(cur() == "x.mp4", "jump after guarded move")
 
-    # ---- guard: cancel at cut time unmarks ------------------------------------------ #
+    # ---- guard: cancel at paste time unmarks ---------------------------------------- #
     con.asked.clear()
     d = goto(sub)
-    point(d, "x.mp4")
+    cancel_file = mk(os.path.join(sub, "cancel.mp4"))
+    os.symlink(cancel_file, os.path.join(view, "cancel.mp4"))
+    point(d, "cancel.mp4")
     con.answers[:] = ["c"]
     fm.cut()
     pump(fm)
-    ok(not fm.copy_buffer and not fm.do_cut, "cancel at cut empties buffer")
+    ok(bool(fm.copy_buffer) and fm.do_cut, "cut leaves buffer until paste")
+    goto(other)
+    fm.paste()
+    pump(fm)
+    ok(any("move?" in a for a in con.asked), "paste asks before cancel")
+    ok(
+        bool(fm.copy_buffer)
+        and fm.do_cut
+        and os.path.exists(cancel_file)
+        and not os.path.exists(os.path.join(other, "cancel.mp4")),
+        "cancel at paste leaves buffer and source",
+    )
+    os.unlink(os.path.join(view, "cancel.mp4"))
 
     # ---- guard: cut WITHOUT hook prompt (buffer set directly) -> prompt at paste, R = replace ---- #
     con.asked.clear()

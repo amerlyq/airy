@@ -46,6 +46,7 @@ def _run_isolated_case():
     M.vdsym.data_roots = (d1, d2)
     vdconf.DASHBOARD_ROOT = fs.join(base, "bnm")
     vdconf.RECOVERY_LOG = fs.join(base, "state/moves.log")
+    vdconf.PROMPT_ON_CUT = True  # these reliability cases answer the cut-time prompt
     M._cache.warmed = True
     vdconf.WARM_ON_CD = False
     M.run_async = vddangling.run_async = lambda _fm, work, then, _name: then(work())

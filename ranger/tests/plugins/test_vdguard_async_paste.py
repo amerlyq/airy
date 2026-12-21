@@ -87,6 +87,7 @@ def _run_isolated_case():
             fm.loader.work()
 
     # ---- dd: immediate notice, async scan, one compact prompt -------------------------------- #
+    C.PROMPT_ON_CUT = True
     f = mk(os.path.join(data, "a_very_long_name_" + "x" * 90 + ".mp4"))
     os.symlink(f, os.path.join(view, os.path.basename(f)))
     d = goto(view)
