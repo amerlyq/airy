@@ -1,8 +1,8 @@
 """VD query parsing and matching stay usable outside Ranger."""
 
 from vdbm.query import (
-    format_matches,
     cache_mode,
+    format_matches,
     lookup,
     normalize_name,
     numeric_queries,

@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from typing import ClassVar, TypeAlias, cast
 
 from ranger.api.commands import Command
+
 from integ.search import (
     QUOTED_PATTERN,
     bare_pattern,

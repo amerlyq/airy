@@ -76,8 +76,8 @@ def build_editor_search(
 
 
 __all__ = (
-    "RG_BASE",
     "QUOTED_PATTERN",
+    "RG_BASE",
     "bare_pattern",
     "build_editor_search",
     "build_rg_editor_command",

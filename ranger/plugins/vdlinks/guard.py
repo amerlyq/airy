@@ -19,14 +19,15 @@ import time
 from collections.abc import Callable, Sequence
 from os import path as fs
 
-from fmops.symlink import duplicate_link_note as _duplicate_link_note
-from fmops.symlink import link_targets_path as _link_targets_path
-from fmops.symlink import same_link_target as _same_link_target
-from integ.clipboard import copy_text_with_status
 from ranger.config.commands import delete as _default_delete
 from ranger.config.commands import rename as _default_rename
 from ranger.config.commands import trash as _default_trash
 from ranger.ext.shell_escape import shell_quote
+
+from fmops.symlink import duplicate_link_note as _duplicate_link_note
+from fmops.symlink import link_targets_path as _link_targets_path
+from fmops.symlink import same_link_target as _same_link_target
+from integ.clipboard import copy_text_with_status
 from vdbm import guard as _guard_core
 from vdbm import move_transaction as _move_core
 from vdbm.clip_names import find_clip_siblings as find_clips

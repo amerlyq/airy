@@ -24,7 +24,7 @@ else:
     from .clips import clip_sorting, group_clips
 
     clip_grouping = clips
-    __all__.extend(("clip_sorting", "clip_grouping", "clips", "group_clips"))
+    __all__.extend(("clip_grouping", "clip_sorting", "clips", "group_clips"))
 
 if clips is not None:
     try:
@@ -36,7 +36,7 @@ if clips is not None:
         from .duration import view_duration
 
         vddur_sort_linemode = duration
-        __all__.extend(("duration", "view_duration", "vddur_sort_linemode"))
+        __all__.extend(("duration", "vddur_sort_linemode", "view_duration"))
 else:
     duration = None
 
@@ -49,4 +49,4 @@ else:
     from .size import dcsize
 
     vdsize_cumulative = size
-    __all__.extend(("size", "dcsize", "vdsize_cumulative"))
+    __all__.extend(("dcsize", "size", "vdsize_cumulative"))

@@ -21,13 +21,13 @@ def _run_isolated_case():
     ]
     sys.path.insert(0, str(root))
 
-    import plugins
+    import plugins  # noqa: F401  # importing registers the checkout core bootstrap
 
     assert str(source) in sys.path
     import fmops
+    import fmops.paste
     import integ
     import vdbm
-    import fmops.paste
     import vdbm.guard
     import vdbm.tree_size
 

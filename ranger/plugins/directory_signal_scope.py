@@ -1,7 +1,7 @@
 """Avoid directory callbacks for setlocal/setinregex changes elsewhere."""
 
-from functools import lru_cache
 import re
+from functools import lru_cache
 
 from ranger.container.directory import Directory
 

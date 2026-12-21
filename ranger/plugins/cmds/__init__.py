@@ -31,18 +31,18 @@ else:
     __all__.extend(("avfs_left", "avfs_right"))
 
 try:
-    from .cd import cda, cd_gitroot, cd_realdir, cd_samedur, cd_samedur_ji, cd_shelldir
+    from .cd import cd_gitroot, cd_realdir, cd_samedur, cd_samedur_ji, cd_shelldir, cda
 except Exception:
     _LOG.exception("directory-jump command adapters unavailable; commands disabled")
 else:
     __all__.extend(
         (
-            "cda",
             "cd_gitroot",
             "cd_realdir",
             "cd_samedur",
             "cd_samedur_ji",
             "cd_shelldir",
+            "cda",
         )
     )
 

@@ -16,11 +16,10 @@ def _run_isolated_case():
     """Process-isolated vdguard asynchronous paste and vddangling integration scenario."""
 
     import sys
+    import time
     from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    import importlib
-    import threading
 
     globals().update(
         {

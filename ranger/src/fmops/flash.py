@@ -116,4 +116,4 @@ def pick_next(
     return after[0] if after else hits[0]
 
 
-__all__ = ("FlashHistory", "MERGE", "SelectSpec", "parse_select", "pick_next")
+__all__ = ("MERGE", "FlashHistory", "SelectSpec", "parse_select", "pick_next")

@@ -2,18 +2,20 @@ import os
 
 from ranger.container.directory import Directory
 from ranger.container.fsobject import FileSystemObject
+
 from vdbm import duration as _duration_core
 from vdbm import vdprobe
+
 from . import clips
 
 try:
+    import ranger.gui.context as gui_context
     from ranger.api import register_linemode
     from ranger.api.commands import Command
     from ranger.core.filter_stack import stack_filter
     from ranger.core.linemode import DEFAULT_LINEMODE, LinemodeBase
     from ranger.core.shared import FileManagerAware
-    import ranger.gui.context as gui_context
-    import ranger.gui.widgets.browsercolumn as browsercolumn
+    from ranger.gui.widgets import browsercolumn
 except Exception:
     pass
 else:
@@ -235,7 +237,7 @@ else:
 
     if "duration_unpaired" not in gui_context.CONTEXT_KEYS:
         gui_context.CONTEXT_KEYS.append("duration_unpaired")
-    setattr(gui_context.Context, "duration_unpaired", False)
+    gui_context.Context.duration_unpaired = False
     _old_hook_before_drawing = getattr(
         browsercolumn.hook_before_drawing,
         "_duration_original",

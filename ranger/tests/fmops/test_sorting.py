@@ -1,9 +1,8 @@
 """Pure sorting keys used by Ranger's sorting adapters."""
 
+import ctypes
 import struct
 from types import SimpleNamespace
-
-import ctypes
 
 from fmops import sorting
 

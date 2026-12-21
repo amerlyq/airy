@@ -10,7 +10,6 @@ from vdbm.tree_size import (
     TreeSizeService,
     codec_label,
     matches_codec,
-    parse_codec_spec,
     select_size_entries,
 )
 

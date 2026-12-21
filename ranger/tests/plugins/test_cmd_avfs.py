@@ -1,6 +1,7 @@
 """AVFS archive navigation falls back cleanly outside mount paths."""
 
 from types import SimpleNamespace
+
 from plugins.cmds import avfs as cmd_avfs
 
 

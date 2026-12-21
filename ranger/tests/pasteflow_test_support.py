@@ -1,10 +1,8 @@
 import os
-import shutil
 import sys
 import tempfile
-from pathlib import Path
-import time
 import types
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ranger
@@ -48,7 +46,6 @@ class UI:
 
 
 def make_fm(cwd):
-    from ranger.ext.signals import SignalDispatcher
 
     ui = UI()
     fm = FM(ui=ui, paths=[cwd])

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
 import os
+from collections.abc import Callable, Iterable, Mapping
 from stat import S_ISREG
 
 

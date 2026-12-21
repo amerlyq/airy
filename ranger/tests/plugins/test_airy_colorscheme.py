@@ -1,14 +1,15 @@
 """Context colors for workflow directories, clips, and links."""
 
 import importlib.util
-from types import SimpleNamespace
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import ranger.gui.context as ranger_context
 from colorschemes.airy import Scheme
-from plugins import airy_colorscheme as colors
 from ranger.gui.color import default_colors
+
+from plugins import airy_colorscheme as colors
 
 
 def test_workflow_directory_and_suffix_colors_are_added():

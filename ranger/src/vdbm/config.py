@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 
-from .clip_names import CLIP_SUFFIX_PATTERN as CLIP_SUFFIX
+from .clip_names import CLIP_SUFFIX_PATTERN as CLIP_SUFFIX  # noqa: F401
 
 # _XDG_DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
 # DASHBOARD_ROOT = os.path.expanduser(

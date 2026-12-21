@@ -1,6 +1,7 @@
 """xattr command validates modifiers and delegates changes to chattr."""
 
 from types import SimpleNamespace
+
 from plugins.xattr import xattr
 
 

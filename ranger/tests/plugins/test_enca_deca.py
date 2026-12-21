@@ -1,6 +1,7 @@
 """Encryption and compression helpers round trip data without external tools."""
 
 import pytest
+
 from plugins import enca_deca
 
 

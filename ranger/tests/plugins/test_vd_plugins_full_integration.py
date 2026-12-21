@@ -1,7 +1,7 @@
 """Pytest coverage for plugin behavior that requires a fresh Ranger process."""
 
-from pathlib import Path
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -20,7 +20,6 @@ def _run_isolated_case():
     from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    import importlib
 
     globals().update(
         {

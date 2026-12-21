@@ -1,7 +1,7 @@
 """Pytest coverage for plugin behavior that requires a fresh Ranger process."""
 
-from pathlib import Path
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -15,7 +15,7 @@ def test_pasteflow_basic(run_isolated_test_module):
 def _run_isolated_case():
     """Process-isolated basic pasteflow copy and cursor-selection scenario."""
 
-    from plugins import pasteflow
+    from plugins import pasteflow  # noqa: F401  # installs Ranger paste hooks
 
     globals().update(
         {

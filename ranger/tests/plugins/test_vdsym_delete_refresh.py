@@ -16,9 +16,7 @@ def _run_isolated_case():
 
     # :delete prompts (Esc/Enter never delete), symlink-to-symlink, directories, only inside VD roots; cv on an unused symlink; cV dashboard name; refresh modes (default/norefresh/visited); cd signal.
     import os
-    import sys
     import tempfile
-    import time
     import types
     from os import path as fs
 

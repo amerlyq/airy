@@ -1,8 +1,9 @@
 import os
 
 import ranger.api
-from fmops.navigation import parse_path_aliases
 from ranger.core.fm import FM
+
+from fmops.navigation import parse_path_aliases
 
 old_hook_init = ranger.api.hook_init
 
@@ -10,7 +11,7 @@ old_hook_init = ranger.api.hook_init
 def get_colorscheme(fm: FM) -> str:
     try:
         fpath = os.path.expanduser("~/.config/airy/theme")
-        with open(fm.confpath(fpath), "r") as f:
+        with open(fm.confpath(fpath)) as f:
             theme = f.readline()
     except OSError:
         theme = "dark"
@@ -29,7 +30,7 @@ def aura_pathes(fm: FM) -> None:
     #     os.environ.get("RANGER_PATH_ALIASES", "~/.config/airy/pathes")
     # )
     try:
-        with open(fm.confpath(fpathes), "r") as f:
+        with open(fm.confpath(fpathes)) as f:
             pathes = f.read()
     except OSError:
         return fm.notify(fpathes, bad=True)

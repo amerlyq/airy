@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import ClassVar
 
 from ranger.api.commands import Command
+
 from fmops.rename import PROGRESS_PATTERN, progress_name
 
 

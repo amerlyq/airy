@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import ClassVar, cast
 
 from ranger.api.commands import Command
+
 from fmops.base_util import CompletionResult
 from fmops.navigation import rotate_from
 

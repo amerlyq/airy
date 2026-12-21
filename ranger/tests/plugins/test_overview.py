@@ -1,6 +1,7 @@
 """Overview movement preserves the standard movement path when disabled."""
 
 from types import SimpleNamespace
+
 from plugins import overview
 
 

@@ -6,8 +6,8 @@ import os
 
 from ranger.container.directory import Directory
 from ranger.container.fsobject import FileSystemObject
-from fmops import sorting as _sorting_core
 
+from fmops import sorting as _sorting_core
 
 # Birth time
 _statx = _sorting_core.statx

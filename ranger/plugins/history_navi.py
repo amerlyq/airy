@@ -52,6 +52,7 @@ FORK = "truncate"
 import os
 
 import ranger
+
 from fmops.history import record_visit
 
 _RANGER_DIR = os.path.dirname(os.path.abspath(ranger.__file__)) + os.sep

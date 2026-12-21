@@ -12,8 +12,8 @@ from os import path as fs
 from typing import ClassVar
 
 from ranger.api.commands import Command
-from fmops import document as core
 
+from fmops import document as core
 from fmops.base_util import today_date
 
 

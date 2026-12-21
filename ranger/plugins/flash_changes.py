@@ -18,6 +18,7 @@ from ranger.gui import color as ranger_color
 from ranger.gui import colorscheme as ranger_colorscheme
 from ranger.gui import ui as ranger_ui
 from ranger.gui.widgets import browsercolumn
+
 from fmops.flash import FlashHistory, parse_select, pick_next
 from fmops.paste import directory_signature as _signature
 

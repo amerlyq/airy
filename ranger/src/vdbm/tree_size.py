@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 import stat
 import time
-from dataclasses import dataclass
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 
 MODES = ("file", "all", "video")
 DEFAULT_EXTENSIONS = (".mp4",)

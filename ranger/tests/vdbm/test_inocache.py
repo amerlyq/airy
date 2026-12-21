@@ -1,7 +1,5 @@
 """Tests for the reusable inode, directory, tag, and path stores."""
 
-import os
-
 from vdbm import inocache
 
 

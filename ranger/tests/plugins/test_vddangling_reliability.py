@@ -1,7 +1,7 @@
 """Pytest coverage for plugin behavior that requires a fresh Ranger process."""
 
-from pathlib import Path
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -17,16 +17,20 @@ def _run_isolated_case():
     """Process-isolated vddangling monitor and vdguard relocation integration scenario."""
 
     # R never leaves old links, inode-based relocation, existence filter, unreadable dirs, dangling check (piggy-back prompt, one-shot ranger timer via Loader.work), :dangling, links-only views.
-    import importlib
     import os
-    import sys
     import tempfile
     import threading
     import time
     import types
     from os import path as fs
 
+    from plugins.vdlinks import dangling as vddangling
+    from plugins.vdlinks import guard as vdguard
+    from plugins.vdlinks import util as vdutil
+    from plugins.vdlinks import vdconf
+
     import plugin_test_paths as paths  # noqa: F401
+    from plugins import rhooks
 
     globals().update(
         {

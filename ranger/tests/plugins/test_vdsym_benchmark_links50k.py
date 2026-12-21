@@ -19,10 +19,8 @@ def _run_isolated_case():
     # Benchmark: cost of check_dangling() with 50k symlinks (runs on every refreshing :vdsym).
     import os
     import shutil
-    import sys
     import tempfile
     import time
-    import types
     from os import path as fs
 
     from plugins.vdlinks import dangling as D

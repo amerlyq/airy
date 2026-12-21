@@ -1,7 +1,7 @@
 """Pytest coverage for plugin behavior that requires a fresh Ranger process."""
 
-from pathlib import Path
 import importlib
+from pathlib import Path
 
 import pytest
 

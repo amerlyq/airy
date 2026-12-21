@@ -20,21 +20,17 @@ def _run_isolated_case():
     import sys
     import tempfile
     import threading
-    import time
     import types
     from os import path as fs
 
-    import ranger
-    from plugins.vdlinks import symlink as M
-    from plugins import rhooks as RH
-    from plugins import pasteflow
     from plugins.vdlinks import guard as G
-    from plugins.vdlinks import dangling as vddangling
+    from plugins.vdlinks import symlink as M
     from ranger.core.actions import Actions
     from ranger.core.shared import FileManagerAware, SettingsAware
     from ranger.core.tab import Tab
 
     import plugin_test_paths as paths  # noqa: F401
+    from plugins import rhooks as RH
 
     class Entry:
         def __init__(s, p):

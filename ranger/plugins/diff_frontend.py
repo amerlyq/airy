@@ -1,9 +1,9 @@
 import os
 import shlex
-
 from collections.abc import Callable
 
 from ranger.api.commands import Command
+
 from fmops import diff as _diff_core
 
 # DEV: df cidx!=tidx: search file with same name in tidx

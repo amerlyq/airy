@@ -19,7 +19,6 @@ def _run_isolated_case():
     # Benchmark: 80k files / 2.5k dirs: cold build (fd and scandir), validate, backlinks, glob + exact lookups.
     import os
     import shutil
-    import sys
     import tempfile
     import time
     import types

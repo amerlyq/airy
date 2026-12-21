@@ -1,6 +1,7 @@
 """Console, edit, and mkdir usability behavior."""
 
 from types import SimpleNamespace
+
 from plugins.cmds.cli import console, edit, mkdir, touch
 
 

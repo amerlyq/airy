@@ -13,6 +13,7 @@ from os.path import dirname, expanduser, join, lexists
 from typing import cast
 
 from ranger.api.commands import Command
+
 from fmops.base_util import CompletionResult
 
 try:

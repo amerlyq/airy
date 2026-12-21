@@ -1,7 +1,8 @@
 """Directory jump commands resolve paths and preserve expected selections."""
 
 from types import SimpleNamespace
-from plugins.cmds.cd import cda, cd_realdir
+
+from plugins.cmds.cd import cd_realdir, cda
 
 
 def test_cda_resolves_relative_path_and_selects_file(tmp_path):

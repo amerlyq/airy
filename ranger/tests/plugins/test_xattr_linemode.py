@@ -1,6 +1,7 @@
 """xattr line mode decodes lsattr output and handles unsupported filesystems."""
 
 from subprocess import CalledProcessError
+
 import pytest
 from plugins.xattr import XAttrLinemode
 

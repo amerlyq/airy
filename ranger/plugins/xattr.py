@@ -9,6 +9,7 @@ from ranger.api.commands import Command
 from ranger.container.fsobject import FileSystemObject
 from ranger.core.fm import FM
 from ranger.core.linemode import LinemodeBase
+
 from integ.chattr import chattr_command, parse_chattr_spec, read_lsattr, toggle_modes
 
 old_hook_init = ranger.api.hook_init

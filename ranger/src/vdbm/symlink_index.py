@@ -5,8 +5,8 @@ No Ranger objects or UI are imported here. The adapter supplies configured roots
 
 from __future__ import annotations
 
-import logging
 import hashlib
+import logging
 import os
 import re
 import subprocess
@@ -19,7 +19,7 @@ from fnmatch import translate as glob_translate
 from os import path as fs
 from typing import NamedTuple
 
-from fmops.symlink import _gone, _hops, _norm, _safe_readlink
+from fmops.symlink import _hops, _norm, _safe_readlink
 from vdbm import config as C
 
 _LOG = logging.getLogger("vdbm.symlink_index")

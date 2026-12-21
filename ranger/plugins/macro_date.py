@@ -8,6 +8,7 @@
 
 import ranger.core.actions
 from ranger.core.actions import Actions
+
 from integ.ranger_macros import add_date_macros
 
 # Save the original macro function

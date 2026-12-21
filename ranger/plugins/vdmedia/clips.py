@@ -11,6 +11,7 @@ import os
 
 from ranger.container.directory import Directory
 from ranger.gui.widgets.browsercolumn import BrowserColumn
+
 from vdbm.clip_names import clip_key as _clip_key
 from vdbm.clip_names import clip_source, grouped_order
 

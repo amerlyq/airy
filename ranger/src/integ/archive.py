@@ -10,7 +10,7 @@ import os
 import shutil
 import subprocess
 import tarfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -327,7 +327,7 @@ def _ts_passphrase() -> str:
     DIAGNOSIS: if sender rounded up but receiver calls :deca in the "old"
     minute, the auto-ts won't match — pass explicit ts.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     seconds_left = 60 - now.second
     if seconds_left <= _ROLLOVER_THRESHOLD_S:
         # Round up: advance to next minute

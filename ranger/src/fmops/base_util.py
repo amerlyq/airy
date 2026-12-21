@@ -15,7 +15,7 @@ def today_date(delta: int = 7) -> str:
     import datetime
 
     return (
-        datetime.datetime.now(datetime.timezone.utc).astimezone()
+        datetime.datetime.now(datetime.UTC).astimezone()
         - datetime.timedelta(hours=delta)
     ).strftime("%Y-%m-%d")
 

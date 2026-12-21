@@ -1,8 +1,8 @@
 """Diff frontend selection, placeholder expansion, and diagnostics."""
 
 from types import SimpleNamespace
-import pytest
-from plugins.diff_frontend import _pick_selection, _is_cmp_list, df
+
+from plugins.diff_frontend import _is_cmp_list, _pick_selection, df
 
 
 def entry(path):

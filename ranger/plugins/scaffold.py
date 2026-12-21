@@ -20,6 +20,7 @@ import ranger.gui.context
 import ranger.gui.widgets.browsercolumn
 from ranger.api.commands import Command
 from ranger.container.directory import Directory
+
 from fmops.scaffold import add_paths, load_path_lists, remove_paths
 
 TARGET_PATH = os.path.expanduser("~/.local/share/ranger/scaffolds")

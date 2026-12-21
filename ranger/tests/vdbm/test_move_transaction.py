@@ -1,7 +1,5 @@
 """VD move transactions update links without Ranger objects or callbacks."""
 
-from types import SimpleNamespace
-
 from vdbm.move_transaction import MoveTransaction
 from vdbm.symlink_index import _Hit
 

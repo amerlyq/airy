@@ -21,7 +21,6 @@ from vdbm import dangling as _dangling_core
 
 try:  # ranger imports plugins as `plugins.<name>` with the confdir on sys.path
     from plugins import rhooks
-
     from vdbm import config as C
 
     from . import symlink as _core
@@ -35,7 +34,6 @@ try:  # ranger imports plugins as `plugins.<name>` with the confdir on sys.path
     )
 except ImportError:  # fallback: the plugin files somewhere on PYTHONPATH
     import rhooks
-
     from vdbm import config as C
 
     from . import symlink as _core
@@ -209,7 +207,7 @@ def _start() -> None:
     def work() -> None:
         try:
             mon.outcome = (_compare(60.0, C.DANGLING_BUDGET),)
-        except Exception:  # noqa: BLE001
+        except Exception:
             _LOG.exception("vdsym dangling check failed")
             mon.outcome = (None,)
         finally:

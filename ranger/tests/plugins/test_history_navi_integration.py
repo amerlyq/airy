@@ -18,12 +18,12 @@ def _run_isolated_case():
     import os
     import sys
 
-    from plugins import history_navi as H
     import ranger
     from ranger.container.history import History
     from ranger.core.tab import Tab
 
     import plugin_test_paths as paths  # noqa: F401
+    from plugins import history_navi as H
 
     class D:  # Directory stand-in: one object per path, like fm.get_directory()
         _c = {}

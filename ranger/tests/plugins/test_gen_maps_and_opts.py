@@ -1,6 +1,7 @@
 """Startup theme and user path-map generation behavior."""
 
 from types import SimpleNamespace
+
 from plugins import gen_maps_and_opts
 
 

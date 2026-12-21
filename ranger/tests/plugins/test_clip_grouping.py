@@ -3,7 +3,6 @@
 from types import SimpleNamespace
 
 import pytest
-
 from plugins.vdmedia import clips as grouping
 
 

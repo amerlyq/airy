@@ -15,6 +15,7 @@ from os import path as fs
 from typing import ClassVar, cast
 
 from ranger.api.commands import Command
+
 from fmops.base_util import CompletionResult, today_date
 from fmops.navigation import resolve_cd_target
 from vdbm import config as VDBM_CONFIG
@@ -168,9 +169,9 @@ class cd_samedur(Command):
     tolerances: ClassVar[tuple[int, ...]] = (200, 500, 1000, 4000)
 
     def execute(self) -> None:
+        from plugins.vdlinks import symlink as vdsym
         from vdbm import config as vdconf
         from vdbm import vdprobe
-        from plugins.vdlinks import symlink as vdsym
 
         f = self.fm.thisfile
         if f is None:

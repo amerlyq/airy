@@ -1,6 +1,5 @@
 """ripgrep command construction and recursive temporary filtering."""
 
-import re
 from types import SimpleNamespace
 
 from plugins.cmds.ag import ag

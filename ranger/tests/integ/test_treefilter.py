@@ -104,7 +104,7 @@ def test_tree_paths_and_nested_sessions_restrict_results_to_allowed_ancestors():
 # --- :tfilter_undo depth/selection/-a/-u core (undo_dir, parse_undo, spans, prune_walk) ---
 
 
-from integ.treefilter import layers_for_all, parse_undo, prune_walk, undo_dir  # noqa: E402
+from integ.treefilter import layers_for_all, parse_undo, prune_walk, undo_dir
 
 
 def _layer(root, *allowed, full=()):

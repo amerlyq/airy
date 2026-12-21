@@ -62,6 +62,7 @@ import ranger.api
 from ranger.core.actions import Actions
 from ranger.core.loader import CopyLoader, Loadable
 from ranger.ext.safe_path import SUFFIX, get_safe_path
+
 from fmops import paste as _paste_core
 from fmops.symlink import is_dangling
 

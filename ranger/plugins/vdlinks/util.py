@@ -11,10 +11,10 @@ import logging
 import sys
 import time
 from collections.abc import Iterable
-from vdbm.recovery_log import append_recovery_log
-from fmops.prompt import fit_prompt_text
 
+from fmops.prompt import fit_prompt_text
 from vdbm import config as C
+from vdbm.recovery_log import append_recovery_log
 
 _LOG = logging.getLogger("ranger.vdsym")
 
@@ -69,7 +69,7 @@ def fit_text(
     """Ranger adapter: get terminal width, then delegate prompt layout to the core."""
     try:
         width = int(fm.ui.termsize[1])
-    except Exception:  # noqa: BLE001 - no UI (tests): do not cut
+    except Exception:
         width = 10_000
     return fit_prompt_text(width, prefix, name, tail, short_tail)
 
@@ -86,7 +86,7 @@ def run_async(fm, work, then, name: str = "vd") -> None:
     def target() -> None:
         try:
             box.append(work())
-        except Exception:  # noqa: BLE001
+        except Exception:
             _LOG.exception("vdsym: background %s failed", name)
             box.append(None)
 

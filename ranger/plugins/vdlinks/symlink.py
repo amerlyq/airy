@@ -15,6 +15,7 @@ from os import path as fs
 
 from ranger.api.commands import Command
 from ranger.ext.shell_escape import shell_quote
+
 from integ.clipboard import read_text, write_text
 from vdbm import navigation as _navigation_core
 from vdbm import query as _query_core
@@ -22,10 +23,12 @@ from vdbm import query as _query_core
 try:  # ranger imports plugins as `plugins.<name>` with the confdir on sys.path
     from plugins import rhooks
     from vdbm import config as C
+
     from .util import _gone, _norm, _safe_readlink, replace_link, run_async
 except ImportError:  # fallback: the plugin files somewhere on PYTHONPATH
     import rhooks
     from vdbm import config as C
+
     from .util import _gone, _norm, _safe_readlink, replace_link, run_async
 
 _LOG = logging.getLogger("ranger.vdsym")

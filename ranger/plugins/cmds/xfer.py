@@ -12,6 +12,7 @@ import shlex
 from os import path as fs
 
 from ranger.api.commands import Command
+
 from fmops.symlink import (
     duplicate_link_note,
     link_targets_path,

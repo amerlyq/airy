@@ -16,8 +16,6 @@ def _run_isolated_case():
 
     # :vdsym search (exact/glob/ignore-case/links-only/numeric), print, replace, dashboards, backlinks, clips, delete flow, cache persistence over reload.
     import os
-    import shutil
-    import sys
     import tempfile
     import time
     import types
@@ -27,11 +25,10 @@ def _run_isolated_case():
     from plugins.vdlinks import symlink as M
     from plugins.vdlinks import vdconf as C
 
-    import plugin_test_paths as paths  # noqa: F401
+    import plugin_test_paths as paths
 
     C.DANGLING_MONITOR = False  # covered by the vddangling integration test.
     M.run_async = lambda _fm, work, then, _name: then(work())
-    from ranger.api.commands import Command
 
     class Entry:
         def __init__(s, path):

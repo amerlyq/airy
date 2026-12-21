@@ -1,6 +1,7 @@
 """Actualee command rotates listing at the cursor and handles executables."""
 
 from types import SimpleNamespace
+
 from plugins.cmds.actualee import actualee
 
 

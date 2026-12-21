@@ -1,10 +1,11 @@
 """Byte comparison and empty-directory pruning helpers."""
 
-from pathlib import Path
 from types import SimpleNamespace
+
 import pytest
-from fmops.dedup import files_identical, prune_empty_dirs
 from plugins.move_dedup import move_dedup
+
+from fmops.dedup import files_identical, prune_empty_dirs
 
 
 def test_file_comparison_handles_equal_unequal_and_missing_files(tmp_path):

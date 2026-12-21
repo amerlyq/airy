@@ -11,8 +11,9 @@ import ranger.api
 from ranger.api.commands import Command
 from ranger.core.fm import FM
 from ranger.ext.shell_escape import shell_quote
-from integ.clipboard import read_text, write_text
+
 from fmops import yank as core
+from integ.clipboard import read_text, write_text
 
 old_hook_init = ranger.api.hook_init
 

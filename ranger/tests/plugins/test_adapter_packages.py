@@ -51,10 +51,7 @@ def test_command_package_exports_commands_for_ranger_loader():
 
 
 def test_feature_adapters_export_their_commands():
-    import plugins.clipboard as clipboard
-    import plugins.vdlinks as vdlinks
-    import plugins.vdmedia as vdmedia
-    import plugins.xattr as xattr
+    from plugins import clipboard, vdlinks, vdmedia, xattr
 
     assert _ranger_command_names(vdlinks) >= {
         "vdsym",
@@ -74,8 +71,7 @@ def test_feature_adapters_export_their_commands():
 
 
 def test_combined_sorting_and_xattr_modules_load_all_adapters():
-    import plugins.sorting as sorting
-    import plugins.xattr as xattr
+    from plugins import sorting, xattr
 
     assert callable(sorting.sort_by_birthtime), "birth-time sort adapter did not load"
     assert callable(sorting.sort_suffix), "similar-name sort adapter did not load"

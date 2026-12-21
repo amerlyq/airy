@@ -5,10 +5,10 @@ import subprocess
 from types import SimpleNamespace
 
 import pytest
+from plugins.zsh_aliases import zs
 from ranger.core.actions import Actions
 
 from plugins import zsh_aliases
-from plugins.zsh_aliases import zs
 
 FILES = [
     "a b.txt",

@@ -43,7 +43,7 @@ if symlink is not None and util is not None:
     else:
         from .dangling import dangling as _dangling_command
 
-        __all__.extend(("dangling", "_dangling_command"))
+        __all__.extend(("_dangling_command", "dangling"))
 else:
     dangling = None
 

@@ -13,7 +13,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import pytest
-
 import ranger.api
 from ranger.api.commands import CommandContainer
 from ranger.core.actions import Actions
