@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+#%USAGE: $ ./run [-BDHiIklsuxXZ] [DIR] [ARGS...]
+#   ln -s run clc   => claude            (same as ./run)
+#   ln -s run cly   => claude --dangerously-skip-permissions
+#   ln -s run cls   => login shell / arbitrary command
+# MAYBE: create "/b/claude"::
+# #!/bin/sh: exec /d/airy/ai/run "$@"
+# ATTACH: $ ./cls   (from the same $PWD)
+#
+## MAP: opts -> docker up -> image -> names/mounts -> attach-or-run
+## WHY(container as the boundary): covers file tools, hooks, MCP too; inner sandbox only Bash
+## EXT: new mode -> `case ${0##*/}`; new mount -> "extra mounts"; new flag -> getopts
+
+set -o errexit -o errtrace -o functrace -o noclobber -o noglob -o nounset -o pipefail
+shopt -qs inherit_errexit lastpipe
+[[ ${1-} == -x ]] && shift && set -x && xt=${-//[^x]} ||
+  sudo(){ set -x; command sudo "$@"; { set +x; } 2>/dev/null; }
+
+[[ " $(id -nG "$USER") " =~ " docker " ]] || sudo gpasswd -a "${USER:?}" docker
+## FIXED: re-exec the script itself ($0 keeps symlink name), not only its args
+[[ " $(id -nG) " =~ " docker " ]] || exec sg docker -c "$(printf '%q ' "$0" "$@")"
+
+this=$(realpath -e "${BASH_SOURCE[0]:-$0}")
+readonly here=${this%/*} PATH=/usr/bin  # PATH=/b:$HOME/.local/bin:/usr/bin:/usr/sbin
+
+readonly nm=claudedev
+readonly vnm=$nm-home
+readonly ltag="localhost:0/$nm:latest"
+
+DockerActive(){ docker container inspect -f '{{.State.Status}}' -- "${@:?}" 2>/dev/null | grep -qwF running; }
+DockerExists(){ docker image inspect -f '{{.Id}}' -- "${@:?}" &>/dev/null; }
+DockerStopKill(){ docker container stop --signal=SIGTERM --timeout=3 -- "$@"; }
+## WHY(one container per $PWD): parallel projects don't collide; second start attaches
+## WHY(hash suffix): container/host names are limited to 63 chars
+ContainerName(){
+  local tag=${PWD//[^A-Za-z0-9]} hash
+  local cnm="$nm-$tag"
+  if (( ${#cnm} > 63 )); then
+    hash=$(printf '%s' "$PWD" | sha256sum | cut -c1-16)
+    cnm="$nm-${tag:0:$((63 - ${#nm} - 2 - ${#hash}))}-$hash"
+  fi
+  printf '%s' "$cnm"
+}
+
+
+## DIAG: -X drops the volume == login, history, settings, cargo/uv caches
+hostdocker= rebuild= refresh=
+while LC_COLLATE=C getopts 'BDHiIklsuxXZ' o; do
+case $o in '?') exit 2
+;; B) rebuild=1
+;; D) sudo systemctl start docker.service
+;; H) hostdocker=1
+;; i) docker image ls; echo; docker container ps -a; exit
+;; I) docker image ls -a; echo; docker container ps -a; exit
+;; k) DockerStopKill "$(ContainerName)"; exit
+;; l) docker container logs -- "$(ContainerName)"; exit
+;; s) sudo du -sh "$(docker volume inspect "$vnm" --format '{{ .Mountpoint }}')"; exit
+;; u) rebuild=1 refresh=$(date +%s)
+;; X) docker container rm -- "$(ContainerName)" ||:; docker volume rm -- "$vnm" ||:; exit
+;; x) set -x && xt=${-//[^x]}
+;; Z) docker builder prune -a; exit
+esac; done; shift $((OPTIND-1)); unset o
+
+
+if ! err=$(docker info --format '{{.OperatingSystem}}' 2>&1); then
+  if [[ $err =~ "/var/run/docker.sock: connect: no such file or directory" ]]; then
+    [[ -d /run/systemd/system ]] && sudo systemctl start docker
+  fi
+fi
+
+
+if [[ $rebuild ]] || ! DockerExists "$ltag"; then
+  bargs=(
+    --file="$here/Dockerfile.claude"
+    --tag="$ltag"
+    --load
+    --force-rm=true
+    --network=host
+    --progress=plain
+    --build-arg=myuid="$(id -u)"
+    --build-arg=mygid="$(id -g)"
+    --build-arg=CLAUDE_VERSION="${CLAUDE_VERSION:-latest}"
+    # --no-cache
+  )
+  ## WHY: CLAUDE_REFRESH only on -u, so that -B reuses the cached claude layer
+  [[ ! $refresh ]] || bargs+=( --build-arg=CLAUDE_REFRESH="$refresh" )
+  docker buildx build "${bargs[@]}" -- "$here"
+fi
+
+
+## FIXED: DIR argument is consumed, not forwarded into the container
+if [[ -d ${1-} ]]; then cd -- "$1"; shift; fi
+wkdir=$PWD
+cnm=$(ContainerName)
+# BAD:(resolves symlinked repo): repodir=$(git rev-parse --show-toplevel 2>/dev/null || echo "$wkdir")
+# OR: subdir=$(git rev-parse --show-prefix); repodir=${wkdir%"/${subdir%/}"}
+if cdup=$(git rev-parse --show-cdup 2>/dev/null); then
+  repodir=$(cd -L "./$cdup" && pwd -L)
+else
+  repodir=$wkdir
+fi
+# SECU: never expose whole HOME or / read-write
+[[ ! $repodir -ef $HOME && ! $repodir -ef / ]] || { echo "refusing to mount: $repodir" >&2; exit 1; }
+
+
+######## modes
+case ${0##*/}
+in cly) set -- claude --dangerously-skip-permissions "$@"
+;; cls) (($#)) || set -- zsh -l
+;; *) set -- claude "$@"
+esac
+
+
+######## nvim / IDE bridge
+## ALGO: nvim (claudecode.nvim) opens websocket on 127.0.0.1 + writes $cfg/ide/<port>.lock
+##   -> CLI in container reads that lock (bind mount) and connects (--network=host)
+## WHY(same paths inside and outside): lock's workspaceFolders and diff paths must match
+## DIAG(probably): `/ide` finds nothing -> check in order: lock exists on host;
+##   visible in ~/.claude/ide inside; cwd matches; uid matches; PID check across namespaces
+## EXT: if PID check still bites, try --pid=host (weakens isolation)
+hostide=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/ide
+mkdir -p -- "$hostide"
+eargs=( --env=CLAUDE_CODE_IDE_SKIP_VALID_CHECK=true )
+## set by nvim for its terminal buffers; forwarded to both `run` and `exec`
+for v in CLAUDE_CODE_SSE_PORT ENABLE_IDE_INTEGRATION FORCE_CODE_TERMINAL; do
+  [[ ! -v $v ]] || eargs+=( --env="$v" )
+done
+
+tty=( --interactive )
+[[ ! -t 0 || ! -t 1 ]] || tty+=( --tty )
+
+
+## DIAG: attached session dies when the first one exits (--rm, its process is the container)
+## DIAG: mounts/flags (-H) are fixed at creation; `./run -k` to apply new ones
+if DockerActive "$cnm"; then
+  exec docker exec "${tty[@]}" "${eargs[@]}" --workdir="$wkdir" "$cnm" "$@"
+fi
+
+
+rargs=(
+  --name="$cnm"
+  --hostname="$cnm"
+  --workdir="$wkdir"
+  # OR: -v /etc/localtime:/etc/localtime:ro -v /etc/timezone:/etc/timezone:ro
+  # OR: --env=TZ="EET-2EEST,M3.5.0/3,M10.5.0/4"
+  --env=TZ="$(realpath /etc/localtime | sed 's@.*zoneinfo/@@')"
+
+  --rm
+  --read-only=true
+  "${tty[@]}"
+  --pull=never
+  --init
+
+  --cap-drop=ALL
+  --security-opt=no-new-privileges
+  ## ALT: --security-opt seccomp=unconfined --cap-add SYS_ADMIN --security-opt systempaths=unconfined
+  ##   (from codex `run`) lets bwrap nest inside; weakens the outer boundary a lot
+  ## EXT: inner sandbox needs those + "sandbox.enableWeakerNestedSandbox" (or not, with systempaths)
+
+  --network=host
+  --add-host="$cnm:127.0.0.1"
+  ## SECU: host network == agent reaches every localhost service
+  ## ALT: default bridge -- isolated, but breaks nvim bridge (127.0.0.1)
+
+  --log-driver=local
+  --log-opt=mode=non-blocking
+  --log-opt=max-buffer-size=16MiB
+
+  --mount=type=volume,"src=$vnm,dst=/home/user"
+  --mount=type=bind,"src=$hostide,dst=/home/user/.claude/ide"
+  --tmpfs=/tmp:exec,mode=1777
+
+  ## WHY: host .venv/ and target/ stay untouched; also works when repo root is read-only
+  --env=UV_PROJECT_ENVIRONMENT="/home/user/.cache/venv/$cnm"
+  --env=CARGO_TARGET_DIR="/home/user/.cache/target/$cnm"
+
+  "${eargs[@]}"
+)
+
+
+######## extra mounts
+[[ ! -f $HOME/.gitconfig ]] || rargs+=(
+  --mount=type=bind,"src=$HOME/.gitconfig,dst=/home/user/.gitconfig,ro=true"
+)
+ti=/usr/lib/terminfo/t/tmux-256color
+if [[ -f $ti && ${TERM-} == tmux-256color ]]; then
+  rargs+=( --mount=type=bind,"src=$ti,dst=/usr/share/terminfo/t/tmux-256color,ro=true" --env=TERM )
+else
+  rargs+=( --env=TERM=xterm-256color )
+fi
+# EXT: read-only references for the agent
+# rargs+=( --mount=type=bind,"src=/media/lexar,dst=/media/lexar,ro=true,bind-propagation=rslave" )
+# rargs+=( --mount=type=bind,"src=/usr/lib/python3.14/site-packages/ranger,dst=/usr/lib/python3.14/site-packages/ranger,ro=true" )
+# [[ $repodir -ef /d/airy ]] || rargs+=( --mount=type=bind,"src=/d/airy/ranger,dst=/d/airy/ranger,ro=true,bind-propagation=rslave" )
+
+## SECU: docker.sock == root on host, hence opt-in only
+## ALT: always mounted (codex `run`) -- agent can build/run containers without a flag
+[[ ! $hostdocker ]] || rargs+=(
+  --mount=type=bind,"src=/var/run/docker.sock,dst=/var/run/docker.sock"
+  --group-add="$(stat -c '%g' /var/run/docker.sock)"
+)
+
+
+######## repo
+if [[ $wkdir -ef $repodir ]]; then
+  # CASE:(repo root): mount whole repo read-write
+  rargs+=( --mount="type=bind,src=$repodir,dst=$repodir,ro=false,bind-propagation=rslave" )
+  gitdir=$repodir/.git
+else
+  # CASE:(repo subdir): mount repo read-only, then punch rw holes for .git and $wkdir
+  gitdir=$(cd -L "$repodir" && git rev-parse --git-common-dir)
+  [[ $gitdir == /* ]] || gitdir="$repodir/$gitdir"
+  rargs+=(
+    --mount="type=bind,src=$repodir,dst=$repodir,ro=true,bind-propagation=rslave"
+    --mount="type=bind,src=$gitdir,dst=$gitdir,ro=false,bind-propagation=rslave"
+    --mount="type=bind,src=$wkdir,dst=$wkdir,ro=false,bind-propagation=rslave"
+  )
+fi
+## SECU: writable hooks/config == code executed later by *host* git
+## DIAG: "Device or resource busy" on `git config`/`git remote` -> this; do it on host
+## LIMIT: worktrees/submodules with external gitdir at repo root are not covered
+for p in hooks config; do
+  [[ ! -e $gitdir/$p ]] || rargs+=( --mount="type=bind,src=$gitdir/$p,dst=$gitdir/$p,ro=true" )
+done
+
+
+exec docker run "${rargs[@]}" -- "$ltag" "$@"

@@ -1,0 +1,149 @@
+# syntax=docker/dockerfile:1.7
+#%USAGE: $ ./run          ## build if missing, then start claude in $PWD
+#%USAGE: $ ./run -u       ## refetch Claude Code
+#
+## MAP: base(root) -> user(root) -> claude(root) -> rust(user) -> python(user) -> check
+## WHY(layout): /home/user is a runtime VOLUME, seeded from image only when first created
+##   => all tools live in /usr or /opt (image-owned, updated by rebuild); HOME holds only state
+## DIAG: "tool is stale/missing after rebuild" -> was it installed under /home/user?
+## EXT: new system pkg -> "base"; new py tool -> "python"; new rust component -> "rust"
+FROM archlinux:latest
+
+SHELL ["/usr/bin/bash", "-euo", "pipefail", "-xc"]
+WORKDIR /boot
+
+ENV LANG="C.UTF-8"
+
+
+######## base
+## WHY(pacman only, no AUR): everything needed is in official repos or fetched+verified below
+## ALT: pikaur from AUR (in Dockerfile.arch) -- gives any AUR pkg; needs NOPASSWD sudo + makepkg
+## DIAG: "404 / failed retrieving file" -> stale FROM layer; `docker pull archlinux:latest`
+RUN --mount=type=cache,id=pacman-cache,target=/var/cache/pacman/pkg,sharing=locked \
+<<"EOF"
+  echo "${LANG:?} UTF-8" >> /etc/locale.gen
+  echo "LANG=${LANG}" > /etc/locale.conf
+  locale-gen
+  ln -svfT /usr/share/zoneinfo/UTC /etc/localtime
+  ln -svfT bash /usr/bin/sh
+  sed -i 's/#Color/Color/;s/#TotalDownload/TotalDownload/' /etc/pacman.conf
+
+  pkgs=(
+    base-devel sudo zsh git ripgrep fd jq less openssh
+    bubblewrap socat        # optional inner Bash sandbox of Claude Code
+    docker docker-buildx    # client only, used with `./run -H`
+    python uv ruff python-pytest python-pytest-cov ranger
+    rustup
+  )
+  pacman -Syu --noconfirm --needed -- "${pkgs[@]}"
+EOF
+
+
+######## user
+## WHY(uid/gid as ARG): bind-mounted files and nvim's 0600 lock file must match host owner
+## DIAG: EACCES in repo or HOME -> `id` inside vs outside; old volume keeps old uid (./run -X)
+ARG myuser=user
+ARG myhome=/home/${myuser}
+ARG myuid=1000
+ARG mygid=1000
+RUN --network=none <<"EOF"
+  getent group "${mygid:?}" >/dev/null || groupadd --gid "$mygid" "${myuser:?}"
+  useradd --create-home --home-dir "${myhome:?}" --shell /usr/bin/zsh --no-log-init \
+    --uid "${myuid:?}" --gid "$mygid" --comment "$myuser@host" -- "$myuser"
+  # SECU: no sudo rule. Root in this container == `docker exec -u 0` from host
+  ## ALT: NOPASSWD:ALL (in Dockerfile.arch) -- lets the agent pacman-install ad hoc
+  ##   (useless here: ./run uses --read-only and no-new-privileges)
+
+  # HACK: precreate mountpoints, else docker creates them root-owned inside the volume
+  install -d -o "$myuid" -g "$mygid" -m 0755 -- \
+    /d /opt/uv-tools /opt/rustup "$myhome"/{.claude,.claude/ide,.cache,.cargo}
+  install -o "$myuid" -g "$mygid" -m 0644 /dev/null "$myhome/.hushlogin"
+  install -o "$myuid" -g "$mygid" -m 0644 /dev/null "$myhome/.zshrc"  # no zsh newuser wizard
+EOF
+
+
+######## claude
+## WHY(direct signed binary): image-owned /usr/local/bin, version is explicit, chain is verified
+## ALT: `curl -fsSL https://claude.ai/install.sh | bash` -- official one-liner, self-updating;
+##   installs into ~/.local (== volume here), so image rebuild would not update it
+## ALT: AUR claude-code -- pacman-tracked; third-party PKGBUILD
+## DIAG: 404 -> layout of download bucket changed (compare with install.sh)
+## DIAG: "no VALIDSIG" -> key rotated; re-check fingerprint at code.claude.com/docs/en/setup
+## EXT: pin via CLAUDE_VERSION=x.y.z ./run -u ; "stable" channel lags ~1 week
+ARG CLAUDE_VERSION=latest
+ARG CLAUDE_REFRESH=0
+RUN <<"EOF"
+  : "refresh=${CLAUDE_REFRESH}"   # cache-buster set by `./run -u`
+  export GNUPGHOME=$(mktemp -d)
+  cd "$GNUPGHOME"
+  repo=https://downloads.claude.ai/claude-code-releases
+  fpr=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
+  get(){ curl --fail --silent --show-error --location --retry 3 "$@"; }
+  ver=${CLAUDE_VERSION:?}
+  [[ $ver =~ ^[0-9] ]] || ver=$(get "$repo/$ver")
+  case $(uname -m) in x86_64) arch=linux-x64;; aarch64) arch=linux-arm64;; *) exit 1;; esac
+
+  get https://downloads.claude.ai/keys/claude-code.asc | gpg --batch --import
+  get -O "$repo/$ver/manifest.json" -O "$repo/$ver/manifest.json.sig"
+  gpg --batch --status-fd 1 --verify manifest.json.sig manifest.json > status
+  grep -q "VALIDSIG .*$fpr" status
+  sum=$(jq -er ".platforms[\"$arch\"].checksum" manifest.json)
+  get -o claude "$repo/$ver/$arch/claude"
+  echo "$sum  claude" | sha256sum --check
+  install -m 0755 claude /usr/local/bin/claude
+  rm -rf -- "$GNUPGHOME"
+EOF
+
+
+USER ${myuid}:${mygid}
+
+## WHY(CLAUDE_CONFIG_DIR): puts .claude.json + credentials + history into one dir in volume
+## WHY(DISABLE_AUTOUPDATER): rootfs is read-only at runtime; update == rebuild
+ENV USER="${myuser}" \
+  HOME="${myhome}" \
+  SHELL="/usr/bin/zsh" \
+  EDITOR="nvim" \
+  PAGER="less" \
+  LESS="-A -i -j.5 -M -R -S -W -z-2 -x8" \
+  CLAUDE_CONFIG_DIR="${myhome}/.claude" \
+  DISABLE_AUTOUPDATER=1 \
+  RUSTUP_HOME=/opt/rustup \
+  UV_LINK_MODE=copy \
+  UV_TOOL_BIN_DIR=/opt/uv-tools/bin \
+  UV_TOOL_DIR=/opt/uv-tools/lib \
+  PATH="${myhome}/.cargo/bin:/opt/uv-tools/bin:$PATH"
+  # OR: LESS="-a -i -j6 -M -N -R -S -w -z-4 -x4"
+
+
+######## rust
+## WHY(rustup, toolchain in /opt): components + rust-src for rust-analyzer, versioned by image
+## ALT: pacman `rust rust-analyzer` -- smaller, pacman-tracked; no nightly/targets
+## DIAG: "read-only file system" from rustup -> project has rust-toolchain.toml; add it here
+## EXT: rustup toolchain install nightly ; rustup target add ...
+RUN <<"EOF"
+  rustup toolchain install stable --profile minimal \
+    --component clippy,rustfmt,rust-analyzer,rust-src
+  rustup default stable
+EOF
+
+
+######## python
+## WHY(system python + uv): 3.14 from pacman; per-project versions are fetched by uv into HOME
+## LAYOUT: BuildKit caches downloads; Python + tool environments stay in image under /opt.
+## DIAG: C-ext build fails -> headers ship with pacman python; check `python -VV` vs .venv
+RUN --mount=type=cache,id=uv-cache,target=${myhome}/.cache/uv,uid=${myuid},gid=${mygid} \
+<<"EOF"
+  uv tool install --python /usr/bin/python basedpyright
+EOF
+
+
+######## check
+## CHECK: run without cache mount; reject anything hidden by the runtime home volume.
+RUN --network=none <<"EOF"
+  claude --version
+  cargo --version && rustc --version && rust-analyzer --version
+  python -VV && uv --version && ruff --version && basedpyright --version
+EOF
+
+WORKDIR /d
+CMD ["claude"]

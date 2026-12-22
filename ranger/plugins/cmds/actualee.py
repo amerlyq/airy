@@ -9,10 +9,9 @@ from __future__ import annotations
 
 from typing import ClassVar, cast
 
-from ranger.api.commands import Command
-
 from fmops.base_util import CompletionResult
 from fmops.navigation import rotate_from
+from ranger.api.commands import Command
 
 try:
     from plugins._ranger_support import tmpfile
@@ -29,7 +28,7 @@ class actualee(Command):
     def execute(self) -> None:
         cur = self.fm.thisfile
         if cur.is_file and "x" in cur.get_permission_string():
-            self.fm.execute_command(cur.path)
+            self.fm.execute_command([cur.path])
             return
 
         cmd = ["actualee"]
