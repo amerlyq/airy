@@ -16,7 +16,7 @@
       https://github.com/bigcodegen/mcp-neovim-server
       :SUM: ctl-editor-by-chat
   >>>
-  g2g [_] <W:env> TRY:USE: !opencode.nvim plugin
+  g2g [✗] TRY:USE: !opencode.nvim plugin
     [!] THINK: now, that I think about it, maybe sudo-tee is not what I need?
       i.e. generating whole feature by !opencode directly and then cleanup features
         one-by-one can be easier done in another one from @nickj ?
@@ -575,3 +575,235 @@
   [≈] 22:55 55m #gpt !nvim avante.nvim
     Models - Gemini API | Google AI Studio ⌇⡪⣬⣮⣌
       https://aistudio.google.com/docs/models
+
+
+8h 2026-12-22-Tue-W51
+  [^] 02:30 8h #gpt CFG llama.cpp with newer models ⌇⡫⠫⠭⣤
+    VIZ
+      ✓ gc3: Qwen4-35B-A3B
+        ¦ Strongest local open-weight model as of Dec 2026 for tool-calling and
+        ¦ multi-file edits. Only 3B active params per token keeps Threadripper
+        ¦ CPU generation fast (~30–45+ tok/s).
+        # $ llama-server -m Qwen4-35B-A3B-UD-IQ4_XS.gguf -ngl 99 -ncmoe 28 -c 32768 -ctk q8_0 -ctv q8_0 --flash-attn on -t 16 --port 8080
+        ✓ OLD: Best All-Round Daily Driver:
+          Qwen3.5 9B (Q4_K_M or Q6_K)
+          ¦ Best when you want ~80–95+ tok/s instant responses and 64K+ context
+          ¦ without touching system RAM.
+      Best High-Parameter Option (100% in VRAM):
+        PrismML Bonsai 27B (1-bit / Ternary)
+      Best Dense Reasoning & Refactoring (Tight Fit):
+        Gemma 4 12B (Q4_K_M) or Qwen3 14B (IQ4_XS)
+          cap your context window (num_ctx around 8K–16K with q8_0 KV cache
+          quantization) to avoid OOM or RAM offloading
+      Best Ultra-Fast Inline Autocomplete:
+        Qwen2.5-Coder 7B (Q5_K_M) or 3B. Lightweight Fill-in-the-Middle (FIM)
+      ✓ llama.cpp ::
+        Granular MoE Offloading (-ncmoe)
+        Prompt Caching & Concurrent Slots
+        1-Bit / Ternary & Unsloth Dynamic Quants
+    CFG
+      $ sudo pacman -S llama-cpp ggml-cuda
+        [:] WARN: make sure ggml-vulkan is not installed so it doesn't reserve extra VRAM on startup.)
+      # Install llama-swap (either via AUR binary or directly from GitHub releases)
+      $ auri llama-swap-bin vmtouch
+      ~/.zshrc
+        $ export CUDA_PATH=/opt/cuda
+        $ export PATH=/b:$HOME/.local/bin:$CUDA_PATH/bin:/usr/bin
+        $ export NVCC_CCBIN='/usr/bin/g++'
+      # Install uv from [extra] if not already installed, then install the hf CLI tool
+      $ sudo pacman -S --needed uv
+      $ uv tool install "huggingface-hub"
+      # Create model directory (must be readable by systemd DynamicUser)
+      $ sudo mkdir -p /var/lib/llama-models
+      $ sudo chown -R "$USER:$USER" /var/lib/llama-models
+      # 1. Primary Model: Qwen4-35B-A3B (UD-IQ4_XS split shards)
+      $ hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-IQ4_XS*.gguf" --local-dir /var/lib/llama-models/qwen4-35b-a3b
+      # 2. Secondary Fast Model: Qwen3.5-9B (UD-Q4_K_XL)
+      $ hf download unsloth/Qwen3.5-9B-GGUF --include "*UD-Q4_K_XL*.gguf" --local-dir /var/lib/llama-models/qwen3.5-9b
+      # # 3. Download the ~850 MB Qwen3.5-0.8B draft model
+      # $ hf download unsloth/Qwen3.5-0.8B-GGUF --include "*Q8_0*.gguf" --local-dir /var/lib/llama-models/qwen3.5-0.8b
+      # # rm -rf /var/lib/llama-models/qwen3.5-0.8b
+      # Ensure world-read permissions for llama-swap's DynamicUser=yes
+      $ chmod -R a+rX /var/lib/llama-models
+      $ sudo systemctl enable --now llama-swap.service
+    SEE: /d/airy/ai/llama.cpp/config.yaml
+      • -ngl all: Official llama.cpp syntax (replaces the legacy -ngl 99 hack)
+        to offload all layers to the GPU before -ncmoe keeps the first N layers' MoE experts in system RAM.
+      • Automatic PLE handling: Mainline llama.cpp defaults to --lazy-mode
+        auto, which memory-maps the 00002-of-00002.gguf PLE n-gram shard on
+        host/disk rather than loading it into your 2080 Ti's VRAM.
+      • Note on Qwen4 sampling: While the config above preserves your
+        OLD: Modelfile's --temp 0.3 --top-k 20 --top-p 0.9,
+        WARN: Unsloth's official Qwen 4 card recommends --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0
+          when thinking mode is active (or --temp 0.7 --top-p 0.8 when thinking is disabled).
+          You can adjust those per model if you notice looping in thinking blocks.
+      # 2. Pre-warm both GGUF sets into your 64 GB RAM page cache (~38 GB total, leaves ~26 GB free)
+      # Run this once after boot (or add as ExecStartPre in a systemd override)
+      $ cat /var/lib/llama-models/qwen4-35b-a3b/*.gguf /var/lib/llama-models/qwen3.5-9b/*.gguf > /dev/null
+        BET: use .yaml hook to preload and vmtouch to keep pages in RAM during rust builds
+          sudo systemctl edit llama-swap.service
+          [Service]
+          ExecStartPre=/usr/bin/vmtouch -t /var/lib/llama-models/qwen4-35b-a3b/ /var/lib/llama-models/qwen3.5-9b/
+      # 3. Verify RAM page cache absorbed them (look at the "buff/cache" column)
+      $ free -h
+    PERF: qwen3.5-9b (Pure VRAM + 98K Context)
+      # 1. Send a coding prompt to trigger llama-swap to load qwen3.5-9b
+      $ time curl -s http://127.0.0.1:12434/v1/chat/completions \
+        -H "Content-Type: application/json" \
+        -d '{
+          "model": "qwen3.5-9b",
+          "messages": [{"role": "user", "content": "Write a concise Rust function that parses a CSV line with quoted fields without external crates."}],
+          "max_tokens": 256
+        }' | jq -r '.choices[0].message.content'
+      # 2. Check VRAM usage immediately (expect ~8,300 - 8,700 MiB / 11,264 MiB)
+      $ nvidia-smi --query-gpu=memory.used,memory.total --format=csv
+        • Send a test request to qwen4-35b-a3b and check.
+          : Lower -ncmoe 28 step-by-step (e.g., 24, 22) until VRAM usage sits around 10.0–10.3 GB to maximize token generation speed.
+      # 3. Check exact prompt-eval and generation tok/s from llama-server logs
+      $ journalctl -u llama-swap -n 30 --no-pager | grep -E "eval time|prompt eval"
+    PERF: qwen4-35b-a3b (VRAM + Dual-Channel RAM Offload)
+      # 1. Trigger hot-swap from qwen3.5-9b -> qwen4-35b-a3b (time measures swap + generation)
+      $ time curl -s http://127.0.0.1:12434/v1/chat/completions \
+        -H "Content-Type: application/json" \
+        -d '{
+          "model": "qwen4-35b-a3b",
+          "messages": [{"role": "user", "content": "Write a concise Rust function that parses a CSV line with quoted fields without external crates."}],
+          "max_tokens": 256
+        }' | jq -r '.choices[0].message.content'
+      # 2. Check VRAM usage (expect ~9,800 - 10,600 MiB / 11,264 MiB; watch for OOM)
+      $ nvidia-smi --query-gpu=memory.used,memory.total --format=csv
+      # 3. Check real-world dual-channel DDR4 tok/s
+      $ journalctl -u llama-swap -n 30 --no-pager | grep -E "eval time|prompt eval"
+    SUM:ALG: speed/verdict for Dual-Channel DDR4
+      ⁘ prompt_per_second: 53–58 tok/s on qwen4-35b-a3b (vs 98 tok/s on qwen3.5-9b)
+      * 22–32+ tok/s	Worth keeping for cecli / multi-file planning
+        Keep both models. If nvidia-smi shows < 9,800 MiB, lower -ncmoe 30 to 26 (or raise --moe-cache-mib to 2048) to squeeze out ~3–5 more tok/s.
+      * 14–21 tok/s	Borderline (fine for background cecli tasks, sluggish for chat)
+        Test setting "reasoning_effort": "low" in requests so it doesn't spend 60 seconds generating 1,500 thinking tokens before writing code.
+      * <14 tok/s	Not worth the dual-channel penalty for interactive coding
+        Drop qwen4-35b-a3b (reclaiming 32 GB SSD space) and run Qwen3.5-9B (UD-Q6_K_XL or Q6_K, ~7.6 GB) 100% in VRAM at ~80 tok/s with -c 65536.
+      • WARN: If you ever need to save extra VRAM on qwen4-35b-a3b,
+        adjust -ncmoe (e.g., from 30 to 32) or trim -c (e.g., 24576) rather than dropping KV cache below q8_0.
+        ¦ Keep -ctk q8_0 -ctv q8_0—do not lower KV cache quantization to q4_0.
+        ¦ On your RTX 2080 Ti (Turing sm_75), q8_0 runs natively on INT8 Tensor
+        ¦ Cores with virtually zero perplexity loss, whereas q4_0 KV cache
+        ¦ degrades coding precision, long-context variable tracking, and
+        ¦ JSON/diff tool calls while lacking native Turing hardware
+        ¦ acceleration.
+      • If you ever hit a CUDA OOM during a long cecli session, drop
+        --moe-cache-mib slightly (e.g., from 2600 to 2200) to keep a comfortable ~1 GB buffer.
+         so browser tab or Electron app could grabs 500 MiB of VRAM
+      • cuts inline edit latency from ~7–12 seconds down to ~1.5–2.5 seconds
+        while keeping full thinking mode enabled on qwen4-35b-a3b.
+        # OR: --chat-template-kwargs '{"enable_thinking":false}'
+        --reasoning off
+      • Why qwen3.5-9b should stay at 98304: At 8318 MiB / 11264 MiB, you have
+        ~2.9 GB free VRAM, which is enough to bump it to 131072 (128K) if you
+        ever want to—however, community benchmarks on Qwen 3.5 9B show
+        needle-in-a-haystack recall degrades past 96K, and 98304 already covers
+        ~6,000+ lines of code.
+      • How to increase qwen4-35b-a3b to 49152 (48K) safely: With q8_0 KV
+        cache, every +16K context on Qwen4-35B-A3B costs roughly ~750–900 MiB of
+        VRAM. Since you are at 10578 / 11264 MiB (686 MiB free), increasing -c
+        32768 -> -c 49152 will push you slightly over 11 GB unless you reduce
+        --moe-cache-mib 2400 -> --moe-cache-mib 1600 (which costs ~2–3 tok/s in
+        exchange for 16K extra multi-file context). If cecli never hits 32K
+        tokens in your repos, leave it at 32768 and keep the full 65 tok/s.
+    INFO
+      • Switching to qwen3.5-9b + generating 219 tokens took 5.43s total (2.88s inference + ~2.55s swap).
+      • Switching back to qwen4-35b-a3b + generating 256 tokens took 8.86s total (4.75s inference + ~4.11s swap).
+    [$] PERF:
+      Even an idle Xorg + qtile session holds ~300–500 MiB of VRAM (and fragments CUDA allocations)
+      # 1. Switch default systemd target from graphical to headless multi-user (TTY + SSH only)
+      sudo systemctl set-default multi-user.target
+        # revert: sudo systemctl set-default graphical.target
+      # 2. Stop your display manager / Xorg session immediately
+      sudo systemctl isolate multi-user.target
+      # 3. Keep the NVIDIA driver & GPU initialized cleanly without Xorg
+      sudo systemctl enable --now nvidia-persistenced.service
+      # 4. Verify Xorg is gone from GPU processes (should show only llama-server)
+      nvidia-smi
+      • Option A (More speed on dual-channel DDR4): Raise --moe-cache-mib 2400 → --moe-cache-mib 3200 (or lower -ncmoe 30 → -ncmoe 28) to cut dual-channel DDR4 expert cache misses even further.
+      • Option B (Larger context for cecli): Keep --moe-cache-mib 2400 and raise -c 32768 → -c 49152 (48K context) for multi-file cecli sessions.
+    PERF: nvidia-smi --query-gpu=memory.used,memory.free,memory.total --format=csv -l 0.5
+      * should stay below 11,050 MiB
+      SEE: The peak memory.used from nvidia-smi and prompt_per_second at ~31.5K tokens
+        so we know your --moe-cache-mib 2800 setting survives worst-case prefill spikes
+      $ /d/airy/ai/llama.cpp/stress
+      At --moe-cache-mib 2800 (Winner):
+        • Peak VRAM: 10,422 MiB used with 406 MiB free even at 32,736 / 32,768 tokens (99.9% full context).
+        • Speed at full 32K context: 1,320 tok/s prompt ingestion and 59.3 tok/s generation—barely losing ~5 tok/s compared to a 39-token empty prompt (64.5 tok/s).
+        • Prefix caching (cache_n: 30424): Re-evaluating 2,312 new tokens at the tail of a 32K context took only 1.75 seconds.
+      At --moe-cache-mib 3200 (Too close to the edge):
+        • Peak VRAM: 10,822 MiB used with only 6 MiB free (plus ~436 MiB reserved by the CUDA driver/Xorg context). Any minor desktop or driver allocation spike will trigger an OOM.
+        • Speed: Dropped to 52.0–55.8 tok/s because the driver started thrashing/paging small CUDA allocations near the VRAM ceiling.
+      9b: 1,550 tok/s prompt ingestion, and 43.0 tok/s even at 99.99% full 98K context.
+      >>>
+        1. Switch qwen3.5-9b from UD-Q4_K_XL (5.6 GB) to UD-Q5_K_XL or Q6_K (~6.8–7.6 GB):
+          • Fits cleanly inside your 2,598 MiB spare VRAM (~9.5–10.2 GB total with 98K context) and gives noticeably sharper TypeScript/Rust/Lua syntax and tool-call accuracy at roughly the same ~80–84 tok/s.
+        2. Or enable MTP / Draft Speculative Decoding on qwen3.5-9b (--spec-type ngram-simple or Qwen3.5-0.8B draft model):
+          • Unlike qwen4-35b-a3b (which is bottlenecked by dual-channel DDR4 expert fetches), qwen3.5-9b is 100% inside your 2080 Ti's 616 GB/s GDDR6.
+          • Adding --spec-type ngram-simple --spec-ngram-size-n 16 --spec-draft-n-max 4 requires zero extra model downloads and zero extra VRAM, and looks up repeated variable names, types, and boilerplate directly from your current file/prompt—boosting code generation from 84 tok/s → ~110–130+ tok/s on code edits!
+        ---
+        1. Test --moe-cache-cpu-share values (0.5 vs 0.25 vs 0.0):
+          • On a Threadripper 3970X with dual-channel DDR4, --moe-cache-cpu-share 0.5 splits cache-missed MoE experts 50/50 between CPU cores and PCIe-to-GPU transfers.
+          • Because your PCIe 3.0 x16 link (~12–13 GB/s real-world) and dual-channel DDR4 (~42–48 GB/s) saturate differently depending on how many experts miss the 2,200 MiB VRAM cache, testing 0.25 or 0.75 on a 1,000-token generation (max_tokens: 1000) can squeeze out an extra 2–4 tok/s.
+        2. Threadripper 3970X NUMA / CCD Pinning (numactl):
+          • The Threadripper 3970X has 4 CCDs (8 physical cores each) across 2 memory controllers. Linux's scheduler occasionally migrates llama-server worker threads across CCDs during CPU MoE computation, hurting L3 cache locality.
+          • Installing numactl (sudo pacman -S numactl) and wrapping qwen4-35b-a3b's command with numactl --interleave=all spreads the 19 GB offloaded experts + 12 GB PLE table evenly across both DDR4 memory channels instead of overloading one channel.
+          # 1. Check NUMA topology & RAM stick speed (verifies XMP/DOCP frequency on your 2x32GB sticks)
+          lscpu | grep -iE "Model name|Thread|Core|Socket|NUMA"
+          sudo dmidecode -t memory 2>/dev/null | grep -iE "Size:|Speed:|Configured Memory Speed:" | grep -v "No Module"
+          # 2. Check llama-server's own startup & slot metrics from llama-swap's upstream log buffer
+          curl -s "http://127.0.0.1:12434""/logs" | grep -iE "n_ctx|moe|cache|draft|accept|warn|err" | tail -n 30
+          ⁘ Because your BIOS is configured in NPS1 (NUMA node0 CPU(s): 0-63),
+          the motherboard hardware memory controller already interleaves all 4
+          DDR4 channels at the hardware level. numactl --interleave=all would
+          be a complete no-op.
+    DEBUG
+      # Option A: Fetch the captured upstream stderr directly from llama-swap's API
+      curl -s "http://127.0.0.1:12434""/logs" | tail -n 40
+      # Option B: Run llama-swap directly in foreground for 5 seconds to print raw stderr
+      sudo systemctl stop llama-swap.service
+      sudo -u nobody /usr/bin/llama-swap -config /etc/llama-swap/config.yaml
+    PERF
+      1. Why 98,297 Tokens Ran at 42.8 tok/s (vs. 84.3 tok/s at Normal Context)
+        • KV Cache Bandwidth Tax: Every single token generated at 98K context has
+        to read the full 98,297-token KV cache across your 2080 Ti's 616 GB/s
+        GDDR6 bus—cutting generation speed roughly in half (84.3 tok/s → 42.8 tok/s).
+        • Why ngram-simple didn't fire on ./stress: Your ./stress prompt asked
+        "Summarize the function signature above in one sentence" (predicted_n:
+        7), which produced a 7-word prose summary that didn't match any
+        16-token n-gram from the Rust code, and ngram-simple only scans the
+        current prompt rather than maintaining a fast rolling hash map.
+            --spec-type ngram-mod --spec-ngram-min-match-size-n 12 --spec-draft-n-max 6
+      2. Upgrade B: Pair Qwen3.5-0.8B (Q8_0, ~850 MiB) as a True Speculative Draft Model (Biggest Speedup: ~110–140+ tok/s)
+        Unlike n-gram matching (which only helps when copying existing text), a
+        real 0.8B draft model accelerates brand-new code generation, greenfield
+        functions, and chat by 1.4x–1.7x (~115–140 tok/s on normal prompts,
+        ~65–75 tok/s even at 98K context):
+        -md /var/lib/llama-models/qwen3.5-0.8b/Qwen3.5-0.8B-Q8_0.gguf
+        -ngld 99
+        -ctkd q8_0 -ctvd q8_0
+        --spec-draft-n-max 5
+        ⁘ Drop Qwen3.5-0.8B (--spec-type draft-simple) immediately—it cut your
+        speed nearly in half (84.3 tok/s → 46.6 tok/s, and 1,556 tok/s → 1,209 tok/s prefill).
+        • draft_n: 75, draft_n_accepted: 25 (only 33% acceptance): For every 5 tokens the 0.8B draft model predicted, 3–4 were rejected.
+        • Recurrent DeltaNet rollback penalty: Qwen 3.5 uses linear recurrent Gated DeltaNet layers instead of pure Transformer KV cache. Every time Qwen3.5-9B rejects a drafted token, llama.cpp has to snapshot and roll back recurrent state buffers—costing far more time than generating tokens sequentially, while also duplicating prompt prefill work across both models (81.3s vs 63.1s).
+
+
+4h10m 2026-12-23-Wed-W51
+  [X] 18:10 ⫽ 50m #habr : #gpt ⌇⡫⠬⡿⠙
+    [%] NICE: Теоретические основы вайб-кодинга. Быстро, дешево, хорошо / Хабр ⌇⡫⠬⡠⢋
+      https://habr.com/ru/articles/1116592/
+    [%] INFO: Что может локальный Qwen4 35B (A)Obliterated / Хабр ⌇⡫⠬⡠⡱
+      https://habr.com/ru/articles/1122040/
+      [$] TRY: MuseGlimmer
+    [,] NICE: Viridian-8B: современная архитектура локальных LLM-моделей / Хабр ⌇⡫⠬⡠⢃
+      https://habr.com/ru/companies/sberbank/articles/1112484/
+  [•] 02:00 3h20m #gpt PERF: ./stress ⌇⡫⠬⡾⣔
+    [+] ↯ make stress-test with 4 scenarios ※⡫⠬⢅⠖
+    [X] TRY: Temporarily add --spec-type draft-mtp --spec-draft-n-max 2 and set --moe-cache-mib 1500 in your qwen4_ctx macro, then run ./test (300 tokens of Rust/Python):
+      • If predicted_per_second beats 60.2 tok/s (say, 68–75+ tok/s), keep it!
+      • If DDR4 verification overhead drags it below 60 tok/s, revert to --moe-cache-mib 2200 without MTP.
+    [X] PERF: --moe-cache-cpu-share {0.75|0.5|0.25|0.0}

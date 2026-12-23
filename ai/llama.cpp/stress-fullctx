@@ -1,0 +1,33 @@
+#!/usr/bin/python
+# PERF: nvidia-smi --query-gpu=memory.used,memory.free,memory.total --format=csv -l 0.5
+#   * should stay below 11,050 MiB
+#   SEE: The peak memory.used from nvidia-smi and prompt_per_second at ~31.5K tokens
+#     so we know your --moe-cache-mib 2800 setting survives worst-case prefill spikes
+
+import json, urllib.request
+
+# ~31,500 tokens of realistic Rust/Python code lines (leaves room for system prompt + 64 output tokens)
+chunk = "pub fn process_item(id: u64, val: &str) -> Result<usize, String> { Ok(val.len() + id as usize) }\n"
+# payload = chunk * 1982  # OR=991(for 32K)
+# model = "qwen4-35b-a3b"
+payload = chunk * 2978  # <(for 98304)
+model = "qwen3.5-9b"
+
+url = "http://127.0.0.1:12434" + "/v1/chat/completions"
+req = urllib.request.Request(
+    url,
+    data=json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": payload + "\nSummarize the function signature above in one sentence."}],
+        "max_tokens": 64
+    }).encode(),
+    headers={"Content-Type": "application/json"}
+)
+
+try:
+    with urllib.request.urlopen(req) as resp:
+        data = json.loads(resp.read())
+        print("Prompt tokens:", data["usage"]["prompt_tokens"])
+        print("Timings:", json.dumps(data["timings"], indent=2))
+except urllib.error.HTTPError as e:
+    print("HTTP", e.code, e.read().decode())

@@ -1,0 +1,19 @@
+# ~/.cecli.conf.yml
+model-providers:
+  llama-swap:
+    api_base: "http://127.0.0.1:12434/v1"
+    api_key_env:
+      - "LLAMA_SWAP_API_KEY"
+    display_name: "llama-swap (Local)"
+
+# Main model & helper roles (all pinned to qwen4-35b-a3b to prevent mid-task VRAM swaps)
+model: llama-swap/qwen4-35b-a3b
+weak-model: llama-swap/qwen4-35b-a3b
+editor-model: llama-swap/qwen4-35b-a3b
+
+# Agent mode & workflow defaults
+agent: true
+edit-format: diff
+auto-commits: true
+auto-save: true
+show-diffs: true

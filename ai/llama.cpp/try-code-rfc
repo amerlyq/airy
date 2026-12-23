@@ -1,0 +1,41 @@
+#!/usr/bin/python
+# 3. Test qwen3.5-9b n-gram speculative decoding on a realistic code-refactoring prompt
+
+import json, urllib.request
+
+# code = """def calculate_totals(items):
+#     subtotal = 0.0
+#     for item in items:
+#         subtotal += item["price"] * item["quantity"]
+#     tax = subtotal * 0.20
+#     return {"subtotal": subtotal, "tax": tax, "total": subtotal + tax}
+# """
+
+code = """def parse_config(lines):
+    result = {}
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, value = line.split("=", 1)
+        result[key.strip()] = value.strip()
+    return result
+"""
+
+req = urllib.request.Request(
+    "http://127.0.0.1:12434" + "/v1/chat/completions",
+    data=json.dumps({
+        "model": "qwen3.5-9b",
+        # "model": "qwen4-35b-a3b",
+        # "messages": [{"role": "user", "content": "Add type annotations and handle missing discount_rate field in:\n" + code}],
+        "messages": [{"role": "user", "content": "Refactor this Python function to add full type annotations, handle ValueError on malformed lines without =, and preserve the exact logic:\n```python\n" + code + "```"}],
+        "max_tokens": 300
+    }).encode(),
+    headers={"Content-Type": "application/json"}
+)
+
+try:
+    with urllib.request.urlopen(req) as r:
+        print(json.dumps(json.loads(r.read())["timings"], indent=2))
+except urllib.error.HTTPError as e:
+    print("HTTP", e.code, e.read().decode())

@@ -31,6 +31,12 @@ else
   export PATH=/b:$HOME/.local/bin:/usr/bin
 fi
 
+if [[ $HOST == fractal ]]; then
+  export CUDA_PATH=/opt/cuda
+  export PATH=/b:$HOME/.local/bin:$CUDA_PATH/bin:/usr/bin
+  export NVCC_CCBIN='/usr/bin/g++'
+fi
+
 ## TEMP: override for "clipboard"
 # OBSOL(due !su whitelist=DISPLAY): [[ -z ${DISPLAY-} && ... ]]
 [[ -n ${SSH_CONNECTION+x} && $PATH != */b/xc-ssh:* && -d /b/xc-ssh ]] && PATH=/b/xc-ssh:$PATH

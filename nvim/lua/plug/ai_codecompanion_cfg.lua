@@ -31,6 +31,23 @@
 -- local ok, codecompanion = pcall(require, "codecompanion")
 -- if not ok then return end
 
+local CODING_RULES = [[
+### Output & Editing Discipline
+- Respond with working code and brief, direct technical explanations only. Omit READMEs, markdown notes, tutorials, and unrequested docstrings.
+- Make minimal, surgical edits that preserve existing style, imports, and structure.
+- Always write complete, compilable code—never use omission placeholders (`// ...`, `# TODO`, `pass`).
+- Gather missing context by reading workspace files first; only ask a clarifying question if requirements are contradictory or destructive.
+- When applying file edits via tools, match exact surrounding indentation and context lines.
+
+### Stack Standards
+- **Python 3.12+:** Use strict type hints (`X | None`, `collections.abc`), `pathlib.Path`, and `uv`-compatible stdlib patterns.
+- **Rust:** Write idiomatic, clippy-clean code; propagate errors with `Result` and `?`.
+- **Neovim / Lua:** Use modern APIs (`vim.keymap.set`, `vim.api.nvim_create_autocmd`, `vim.uv`, `lazy.nvim` specs).
+- **Bash (Arch Linux):** Quote all expansions (`"$var"`), and scope function variables with `local`.
+- **Configs (YAML, TOML, JSON, systemd, SSH):** Preserve existing comments/layout and validate exact keys and types.
+]]
+
+
 local function find_codex_container(fallback)
   local file = vim.api.nvim_buf_get_name(0)
   if file == "" then
@@ -73,6 +90,90 @@ local function find_codex_container(fallback)
   return fallback
 end
 
+local function make_llama_adapter(default_model, default_thinking)
+  return function()
+    return require("codecompanion.adapters").extend("openai_compatible", {
+      name = default_thinking and "llama_swap_think" or "llama_swap_fast",
+      formatted_name = default_thinking
+          and "Qwen4-35B-A3B (Local/Thinking)"
+          or "Qwen4-35B-A3B (Fast/No-Think)",
+      env = {
+        url = "http://127.0.0.1:12434",
+        api_key = "none",
+        chat_url = "/v1/chat/completions",
+        models_endpoint = "/v1/models",
+      },
+      opts = {
+        stream = true,
+        can_use_tools = true, -- Required in v20 for inline `edit_file` and chat tools
+      },
+      schema = {
+        model = {
+          default = default_model,
+          choices = {
+            ["qwen4-35b-a3b"] = { -- Primary workhorse: Qwen4-35B-A3B via llama-swap
+              formatted_name = "Qwen4-35B-A3B (64K MoE)",
+              meta = { context_window = 65536 },
+              opts = {
+                can_reason = true,
+                can_use_tools = true,
+              },
+            },
+            -- Press <ga> inside either the :CodeCompanionChat or :CodeCompanion
+            -- interactive prompt box to switch between models,
+            -- whenever you actually need 96K context or -np 2 parallel slots.
+            ["qwen3.5-9b"] = { -- Fast pure-VRAM model: Qwen3.5-9B via llama-swap
+              formatted_name = "Qwen3.5-9B (96K VRAM)",
+              meta = { context_window = 98304 },
+              opts = {
+                can_reason = true, -- Set true so CodeCompanion renders <think> blocks when toggled on
+                can_use_tools = true,
+              },
+            },
+          },
+        },
+        -- Match Unsloth's recommended temperatures instead of CodeCompanion's default 0
+        temperature = {
+          default = function(self)
+            local model = require("codecompanion.adapters.utils").resolve_model(self)
+            return model == "qwen4-35b-a3b" and 1.0 or 0.6
+          end,
+        },
+        top_p = {
+          default = 0.95,
+        },
+        enable_thinking = {
+          order = 2,
+          type = "boolean",
+          default = default_thinking,
+          -- OR: enable for matching models
+          -- default = function(self)
+          --   local model = require("codecompanion.adapters.utils").resolve_model(self)
+          --   return model == "qwen4-35b-a3b"
+          -- end,
+          desc = "Enable model reasoning (<think> block)",
+        },
+      },
+      -- How this behaves: qwen4-35b-a3b defaults to enable_thinking =
+      -- true, qwen3.5-9b defaults to enable_thinking = false, and pressing
+      -- gs inside any chat buffer lets you flip enable_thinking on or off
+      -- on the fly without restarting llama-server.
+      handlers = {
+        form_parameters = function(self, params, messages)
+          if params.enable_thinking ~= nil then
+            -- llama-server accepts both reasoning_effort and chat_template_kwargs
+            --   OLD: params.chat_template_kwargs = { enable_thinking = params.enable_thinking, }
+            params.reasoning_effort = params.enable_thinking and "high" or "none"
+            params.enable_thinking = nil
+          end
+          return params
+        end,
+      },
+    })
+  end
+end
+
+
 local CC = require("codecompanion")
 CC.setup({
   -- opts = {
@@ -80,9 +181,27 @@ CC.setup({
   -- },
 
   interactions = {
+    -- USAGE: :'<,'>CodeCompanion adapter=codex refactor this loop
+    -- BAD?~~
+    --   • Startup latency: Every new inline session spawns and authenticates the
+    --    CLI subprocess (codex or goose acp), which adds a brief pause compared
+    --    to a direct HTTP API call. (Tip: Press <Up> in the inline input box to
+    --    continue the existing buffer session and avoid respawning the agent.)
+    --   • Rules & skills are bypassed: CodeCompanion does not inject its own Lua
+    --    rules or skills into ACP inline requests—Codex and Goose load their
+    --    own project configuration (AGENTS.md, .goosehints, or MCP extensions)
+    --    instead.
     inline = {
+      adapter = "llama_swap_fast",
+      -- DISABLED: counterproductive, as it always reloads models (2-4s)
+      -- between chat and inline, and also loses cached prefix
+      -- adapter = {
+      --   name = "llama_swap",
+      --   model = "qwen3.5-9b",
+      -- },
+      -- adapter = "codex", -- or "goose"
       -- adapter = "ollama",
-      adapter = "openrouter",
+      -- adapter = "openrouter",
       -- adapter = "openai_responses_inline",
       -- FAIL: ACP adapters are NOT supported for inline interaction.
       --   Keep an HTTP adapter here if you use :CodeCompanion.
@@ -90,8 +209,23 @@ CC.setup({
       -- adapter = "codex_docker",
     },
     chat = {
+      adapter = "llama_swap_think",
+      -- adapter = {
+      --   name = "llama_swap",
+      --   model = "qwen4-35b-a3b",
+      -- },
+      opts = {
+        -- OR: system_prompt = CODING_RULES
+        -- TRY: system_prompt = function(ctx) return ctx.default_system_prompt .. "\n\n" .. CODING_RULES end
+      },
+      tools = {
+        opts = {
+          auto_submit_errors = true, -- Automatically feeds syntax/lint errors back to the model
+        },
+      },
+      -- adapter = "goose", -- Uses the built-in ACP adapter
       -- adapter = "ollama",
-      adapter = "openrouter",
+      -- adapter = "openrouter",
       -- adapter = "codex_docker",
       -- adapter = {
       --   name = "codex_docker",
@@ -108,6 +242,21 @@ CC.setup({
       --   send = false,  -- DFL=<C-s>
       --   close = false  -- DFL=<C-c>
       -- }
+    },
+    cmd = {
+      adapter = "llama_swap_fast",
+    },
+    -- Crucial: Route background title generation & /compact to fast VRAM model (or disable)
+    -- Uses 2nd 96K slot on qwen3.5-9b when active;
+    --   set enabled = false if you prefer zero swap when chatting on qwen4
+    background = {
+      adapter = "llama_swap_fast",
+      chat = {
+        opts = {
+          -- DISABLED: prevent swapping when we use DFL="qwen4-35b-a3b" for everything else
+          enabled = false,
+        },
+      },
     },
     -- cli = {
     --   agent = "codex_docker",
@@ -126,8 +275,22 @@ CC.setup({
     -- },
   },
 
+  display = {
+    chat = {
+      show_settings = true,
+      show_reasoning = true,
+      fold_reasoning = true,
+    },
+  },
+
   adapters = {
     http = {
+      opts = {
+        show_presets = false, -- TRY: hide cloud adapters when pressing `ga`
+      },
+      llama_swap_think = make_llama_adapter("qwen4-35b-a3b", true),
+      llama_swap_fast = make_llama_adapter("qwen4-35b-a3b", false),
+
       ollama = function()
         -- ALT: "openai_compatible" is a generic base adapter that defaults url to http://localhost:11434 (Ollama's default port)
         return require("codecompanion.adapters").extend("ollama", {
@@ -137,7 +300,7 @@ CC.setup({
             -- num_ctx = { default = 12288 },
             model = { default = "qwen35-9b-64k" },
             num_ctx = { default = 98304 },
-            num_predict = { default = -1 },  -- -1 = unbounded, correct for chat/explanation
+            num_predict = { default = -1 }, -- -1 = unbounded, correct for chat/explanation
             -- num_predict = { default = 1024 },
             -- temperature = { default = 0.3 }, -- higher temp, more room for explanation/reasoning
           },
@@ -155,7 +318,7 @@ CC.setup({
             model = {
               -- INFO:(openroute): 50 free requests per day and 20 per minute
               -- default = "thinkingmachines/inkling:free",
-              default = "nvidia/nemotron-3-ultra-550b-a55b:free",  -- #1
+              default = "nvidia/nemotron-3-ultra-550b-a55b:free", -- #1
               -- default = "nvidia/nemotron-3-super-120b-a12b:free",
               -- default = "cohere/north-mini-code:free",  -- #3
               -- default = "poolside/laguna-s-2.1:free",  -- #2
@@ -210,7 +373,7 @@ CC.setup({
           --   OR: codex-proxy, openai-oauth, opencodex
           env = {
             url = "http://127.0.0.1:18080/v1",
-            api_key = "dummy-key",  -- intentional
+            api_key = "dummy-key", -- intentional
           },
           schema = {
             model = {
@@ -283,17 +446,23 @@ CC.setup({
 
 -- FIXED:AGAIN: Force filetype detection for all buffers
 vim.api.nvim_create_autocmd("User", {
-    pattern = "LazyPluginsLoaded",
-    callback = function()
-        for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-            if vim.api.nvim_buf_is_loaded(buf) then
-                local ft = vim.bo[buf].filetype
-                if ft then
-                    vim.api.nvim_buf_set_option(buf, "filetype", ft)
-                end
-            end
+  pattern = "LazyPluginsLoaded",
+  callback = function()
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_loaded(buf) then
+        local ft = vim.bo[buf].filetype
+        if ft then
+          vim.api.nvim_set_option_value("filetype", ft, { buf = buf })
         end
+      end
     end
+    -- Auto-reload buffers in Neovim when external `cecli` terminal modifies files on disk
+    -- vim.opt.autoread = true
+    -- vim.api.nvim_create_autocmd({ "FocusGained", "BufEnter", "CursorHold" }, {
+    --   pattern = "*",
+    --   command = "if mode() != 'c' | checktime | endif",
+    -- })
+  end
 })
 
 local codecompanion_filetype_group = vim.api.nvim_create_augroup("codecompanion_filetype", { clear = true })
@@ -334,7 +503,8 @@ vim.api.nvim_create_autocmd("FileType", {
     map({ "n", "v" }, "<Space>c", "<Cmd>CodeCompanionChat Toggle<CR>", "AI Chat")
     map({ "n", "v" }, "<Space>i", "<Cmd>CodeCompanion<CR>", "AI Inline Prompt")
     map({ "n", "v" }, "<Space>a", "<Cmd>CodeCompanionActions<CR>", "AI Actions")
-    map("v", "<Space>e", ":CodeCompanion /fix<CR>", "AI Fix Selected Code")
+    -- map("v", "<Space>e", ":CodeCompanion /fix<CR>", "AI Fix Selected Code")
+    map("v", "<Space>e", function() return CC.actions() end, "AI Actions (visual)")
     map("v", "<Space>v", ":CodeCompanionChat Add<CR>", "AI Send selection to ACP")
     -- map({ "n", "v" }, "<Space>v", function() return CC.cli("#{this}", { focus = false }) end, "Add context to the CLI agent")
     map({ "n", "v" }, "<Space>l", function() return CC.cli({ prompt = true }) end, "Prompt the CLI agent")
@@ -347,7 +517,7 @@ vim.api.nvim_create_autocmd("FileType", {
       return CC.cli("#{terminal} Sharing the output from the terminal. Can you fix it?", { focus = false, submit = true })
     end, "Send terminal output to CLI agent")
 
-    map("n", "<Space>i", function() CC.prompt("docs") end, "AI 'docs'")
+    map("n", "<Space>I", function() CC.prompt("docs") end, "AI 'docs'")
 
     -- USAGE:(switch): :CodeCompanionChat Adapter [ollama|openrouter|gemini]
     -- map("n", "<Space>ao", function() CC.adapters.set("openrouter") end, "CC: OpenRouter" })
