@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+import urllib.request
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+
+DEFAULT_INPUT = (
+    pathlib.Path("merged_notes.txt")
+    if pathlib.Path("merged_notes.txt").exists()
+    else pathlib.Path("../TODO.nou")
+)
+INPUT_FILE = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_INPUT
+MASTER_INDEX = pathlib.Path("master_index.txt")
+SPECS_DIR = pathlib.Path("subsystem_specs")
+
+URL = "http://127.0.0.1:12434" + "/v1/chat/completions"
+MODEL = "qwen4-35b-a3b"
+MAX_CHARS_PER_CALL = (
+    180_000  # ~60K-65K tokens (fits cleanly inside 98,304 ctx with 16K output room)
+)
+CONTEXT_PADDING = 3
+SIMILARITY_THRESHOLD = (
+    0.40  # Groups repeated variations of the same requirement side-by-side
+)
+CPU_CORES = min(32, os.cpu_count() or 16)
+
+LINE_RE = re.compile(r"^\s*(\d+)\s*\.\.\s*(\d+)\s*\|\s*([a-zA-Z0-9_-]+)\s*\|")
+TOKEN_RE = re.compile(r"[a-zA-Z0-9_]{2,}")
+
+SYSTEM_PROMPT = """You are a principal systems architect synthesizing raw engineering notes for ONE subsystem.
+The notes use symbolic shorthand:
+- `>>>`, `!`, `!!`, `!!!`, `==`, `=>`: hard invariants and consequences
+- `+`, `++`, `-`: pros/cons
+- `MAYBE:`, `ALT:`, `BETTER:`: tentative variations
+- `?`, `???_`, `THINK:`: open questions
+- `A :: N : 1 : N`, `A -> B`: cardinalities and dataflows
+
+Related/repeated note variations have been pre-clustered into `[VARIATION GROUP #N]` blocks so you can compare them directly.
+Synthesize all provided slices into a cohesive, non-contradictory Markdown specification:
+1. **Settled Invariants & Contracts** (compare clustered variations; when two variations conflict, adopt the stricter/more complete invariant and note superseded variations in brackets).
+2. **Interfaces, Cardinalities & Dataflow** (preserve exact `::` and `->` specs).
+3. **Resolved Trade-offs & Rejected Alternatives** (explain why `ALT`/`MAYBE` variations were kept or dropped).
+4. **Remaining Open Questions** (only truly unresolved `???_` items requiring a design decision).
+5. **Implementation Checklist** (ordered, actionable, non-contradictory tasks)."""
+
+
+def merge_ranges(
+    spans: list[tuple[int, int]], total_lines: int
+) -> list[tuple[int, int]]:
+    padded = sorted(
+        (max(1, s - CONTEXT_PADDING), min(total_lines, e + CONTEXT_PADDING))
+        for s, e in spans
+        if e >= s
+    )
+    merged: list[tuple[int, int]] = []
+    for s, e in padded:
+        if merged and s <= merged[-1][1] + 5:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _shingle(text: str) -> frozenset[tuple[str, str, str]]:
+    words = [w.lower() for w in TOKEN_RE.findall(text)]
+    if len(words) < 3:
+        return frozenset()
+    return frozenset(zip(words, words[1:], words[2:]))
+
+
+def cluster_slices_on_cpu(slices: list[tuple[int, int, str]]) -> list[str]:
+    """Uses 32 cores to group near-duplicate requirement variations together before LLM synthesis."""
+    if len(slices) <= 1:
+        return [f"--- Lines {s}..{e} ---\n{txt}" for s, e, txt in slices]
+
+    with ProcessPoolExecutor(max_workers=CPU_CORES) as pool:
+        shingles = list(pool.map(_shingle, [txt for _, _, txt in slices]))
+
+    visited = [False] * len(slices)
+    formatted_groups: list[str] = []
+    group_num = 1
+
+    for i in range(len(slices)):
+        if visited[i]:
+            continue
+        visited[i] = True
+        cluster = [i]
+        si = shingles[i]
+        if si:
+            for j in range(i + 1, len(slices)):
+                if visited[j] or not shingles[j]:
+                    continue
+                sj = shingles[j]
+                inter = len(si & sj)
+                if inter and (inter / len(si | sj)) >= SIMILARITY_THRESHOLD:
+                    visited[j] = True
+                    cluster.append(j)
+
+        if len(cluster) > 1:
+            parts = [
+                f"=== [VARIATION GROUP #{group_num}: {len(cluster)} related slices] ==="
+            ]
+            for idx in cluster:
+                s, e, txt = slices[idx]
+                parts.append(f"--- Lines {s}..{e} ---\n{txt}")
+            formatted_groups.append("\n".join(parts))
+            group_num += 1
+        else:
+            s, e, txt = slices[i]
+            formatted_groups.append(f"--- Lines {s}..{e} ---\n{txt}")
+
+    return formatted_groups
+
+
+def call_qwen4(domain: str, text: str, part: int, total_parts: int) -> str:
+    header = f"Subsystem: `{domain}` (Part {part}/{total_parts})\n\n"
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": header + text},
+        ],
+        "temperature": 0.6,
+        "max_tokens": 16384,
+    }
+    req = urllib.request.Request(
+        URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=1200) as resp:
+        data = json.loads(resp.read())
+
+    timings = data.get("timings", {})
+    print(
+        f"  -> part {part}/{total_parts} done | "
+        f"pp: {timings.get('prompt_per_second', 0):.0f} t/s | "
+        f"tg: {timings.get('predicted_per_second', 0):.1f} t/s"
+    )
+    return data["choices"][0]["message"]["content"]
+
+
+def main() -> None:
+    SPECS_DIR.mkdir(exist_ok=True)
+    lines = INPUT_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+    index_lines = MASTER_INDEX.read_text(encoding="utf-8").splitlines()
+
+    by_domain: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for ln in index_lines:
+        m = LINE_RE.match(ln)
+        if not m:
+            continue
+        s, e, dom = int(m.group(1)), int(m.group(2)), m.group(3).strip().lower()
+        if dom in {"noise", "scratch", "empty", "unknown", "file-header"}:
+            continue
+        by_domain[dom].append((s, e))
+
+    print(f"Loaded {len(by_domain)} domains from {MASTER_INDEX} (source: {INPUT_FILE})")
+
+    for dom, raw_spans in sorted(by_domain.items(), key=lambda x: -len(x[1])):
+        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in dom)
+        out_md = SPECS_DIR / f"{safe_name}.md"
+        if out_md.exists():
+            print(f"[SKIP] {out_md.name} already exists")
+            continue
+
+        merged = merge_ranges(raw_spans, len(lines))
+        raw_slices = [(s, e, "\n".join(lines[s - 1 : e])) for s, e in merged]
+        clustered_blocks = cluster_slices_on_cpu(raw_slices)
+
+        batches, cur, cur_len = [], [], 0
+        for blk in clustered_blocks:
+            if cur and cur_len + len(blk) > MAX_CHARS_PER_CALL:
+                batches.append("\n\n".join(cur))
+                cur, cur_len = [], 0
+            cur.append(blk)
+            cur_len += len(blk)
+        if cur:
+            batches.append("\n\n".join(cur))
+
+        print(
+            f"[EXTRACT] {dom}: {len(merged)} spans -> {len(clustered_blocks)} clusters -> {len(batches)} batch(es)"
+        )
+        t0 = time.time()
+        parts = [call_qwen4(dom, b, i, len(batches)) for i, b in enumerate(batches, 1)]
+        out_md.write_text("\n\n---\n\n".join(parts), encoding="utf-8")
+        print(f"  Saved {out_md} in {time.time() - t0:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+import urllib.request
+from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor,
+                                as_completed)
+
+INPUT_PATH = (
+    pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("../TODO.nou")
+)
+MERGED_CORPUS = pathlib.Path("merged_notes.txt")
+INDEX_DIR = pathlib.Path("notes_index_chunks")
+MASTER_INDEX = pathlib.Path("master_index.txt")
+
+URL = "http://127.0.0.1:12434" + "/v1/chat/completions"
+MODEL = "lfm2.5-1.2b"
+MAX_WORKERS = 6  # Matches -np 6 -c 393216 (65,536 tokens per worker)
+MAX_CHARS_PER_CHUNK = 70_000  # ~25K-28K tokens (<45% of each slot's 64K window)
+CPU_CORES = min(32, os.cpu_count() or 16)
+
+RE_INVARIANT = re.compile(r"(?:>>>|!!!?|==|=>)")
+RE_QUESTION = re.compile(r"(?:\?\?\?_|\bTHINK:|\?\s)")
+RE_OPTION = re.compile(r"\b(?:MAYBE|ALT|BETTER|VIZ|SEP):")
+RE_CARDINALITY = re.compile(r"(?:::|->)")
+RE_DEAD_LINE = re.compile(r"^\s*[-=~_*#]{4,}\s*$")
+
+SYSTEM_PROMPT = """You are a fast architecture note indexer.
+Input lines are formatted as `LINE_NUM| text` (section headers include deterministic `[TAGS]` hints).
+Output ONE line per contiguous topical block using this exact pipe-delimited format (skip empty/noise lines):
+START..END | domain-tag | signals | short topic summary (max 10 words)
+
+Example:
+1..14 | bus-mesh | invariant,tradeoff | Mesh vs bus virtual pool registration
+16..42 | cmd-queues | invariant,question | Where to embed queues for sync vs async cmds
+
+Rules:
+- `domain-tag`: short canonical kebab-case subsystem name (e.g. bus-mesh, channel-protocol, cmd-lifecycle, transport-framing, transit-routing, thread-pools).
+- `signals`: comma-separated subset of [invariant, tradeoff, option, question, diagram] (use `none` if none).
+- Trust `[TAGS]` hints on section headers when assigning `signals`.
+- Output ONLY index lines, no prose, no markdown fences."""
+
+LINE_RE = re.compile(
+    r"^\s*(\d+)\s*\.\.\s*(\d+)\s*\|\s*([a-zA-Z0-9_-]+)\s*\|\s*([^|]*)\|\s*(.+)$"
+)
+
+
+def load_corpus_lines(path: pathlib.Path) -> list[str]:
+    if path.is_file():
+        return path.read_text(encoding="utf-8", errors="replace").splitlines(
+            keepends=True
+        )
+
+    if path.is_dir():
+        files = sorted(
+            p
+            for p in path.rglob("*")
+            if p.is_file() and p.suffix.lower() in {".txt", ".md", ".org", ".notes", ""}
+        )
+        merged: list[str] = []
+        for f in files:
+            rel = f.relative_to(path)
+            merged.append(f"\n%%% FILE: {rel} %%%\n")
+            text = f.read_text(encoding="utf-8", errors="replace")
+            if not text.endswith("\n"):
+                text += "\n"
+            merged.extend(text.splitlines(keepends=True))
+        MERGED_CORPUS.write_text("".join(merged), encoding="utf-8")
+        print(f"Merged {len(files)} files into {MERGED_CORPUS}")
+        return merged
+
+    raise FileNotFoundError(f"Input path not found: {path}")
+
+
+def _analyze_section(sec_lines: list[tuple[int, str]]) -> list[str]:
+    """Worker run across 32 Threadripper cores: strips dead divider lines & pre-tags section headers."""
+    if not sec_lines:
+        return []
+    body = "".join(txt for _, txt in sec_lines)
+    tags: list[str] = []
+    if RE_INVARIANT.search(body):
+        tags.append("invariant")
+    if RE_QUESTION.search(body):
+        tags.append("question")
+    if RE_OPTION.search(body):
+        tags.append("option")
+    if RE_CARDINALITY.search(body):
+        tags.append("diagram")
+
+    out: list[str] = []
+    for idx, (lineno, txt) in enumerate(sec_lines):
+        if RE_DEAD_LINE.match(txt):
+            continue
+        if idx == 0 and tags and re.match(r"^\s*%%%?\s+", txt):
+            txt = f"{txt.rstrip()} [TAGS: {','.join(tags)}]\n"
+        out.append(f"{lineno}| {txt}")
+    return out
+
+
+def preprocess_on_cpu(lines: list[str]) -> list[str]:
+    sections: list[list[tuple[int, str]]] = []
+    cur: list[tuple[int, str]] = []
+    for i, line in enumerate(lines, 1):
+        if cur and re.match(r"^\s*%%%?\s+", line):
+            sections.append(cur)
+            cur = []
+        cur.append((i, line))
+    if cur:
+        sections.append(cur)
+
+    with ProcessPoolExecutor(max_workers=CPU_CORES) as pool:
+        processed_sections = list(
+            pool.map(
+                _analyze_section, sections, chunksize=max(1, len(sections) // CPU_CORES)
+            )
+        )
+    return [ln for sec in processed_sections for ln in sec]
+
+
+def build_chunks(numbered_lines: list[str], max_chars: int) -> list[str]:
+    chunks, cur, cur_len = [], [], 0
+    for line in numbered_lines:
+        is_header = bool(re.match(r"^\d+\|\s*%%%?\s+", line))
+        if cur and is_header and cur_len + len(line) > max_chars:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        elif cur and cur_len + len(line) > max_chars * 1.25:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        cur.append(line)
+        cur_len += len(line)
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+def process_chunk(idx: int, total: int, chunk: str) -> tuple[int, list[str]]:
+    out_file = INDEX_DIR / f"chunk_{idx:04d}.txt"
+    if out_file.exists():
+        valid = [
+            ln.strip()
+            for ln in out_file.read_text(encoding="utf-8").splitlines()
+            if LINE_RE.match(ln)
+        ]
+        return idx, valid
+
+    t0 = time.time()
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": chunk},
+        ],
+        "temperature": 0.0,
+        "max_tokens": 4096,
+    }
+    req = urllib.request.Request(
+        URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        data = json.loads(resp.read())
+
+    raw = data["choices"][0]["message"]["content"]
+    timings = data.get("timings", {})
+    valid = [ln.strip() for ln in raw.splitlines() if LINE_RE.match(ln)]
+    out_file.write_text("\n".join(valid) + "\n", encoding="utf-8")
+    print(
+        f"[{idx}/{total}] {len(valid)} blocks | {time.time() - t0:.1f}s | "
+        f"pp: {timings.get('prompt_per_second', 0):.0f} t/s | "
+        f"tg: {timings.get('predicted_per_second', 0):.0f} t/s"
+    )
+    return idx, valid
+
+
+def main() -> None:
+    INDEX_DIR.mkdir(exist_ok=True)
+    t_start = time.time()
+    raw_lines = load_corpus_lines(INPUT_PATH)
+    numbered_lines = preprocess_on_cpu(raw_lines)
+    chunks = build_chunks(numbered_lines, MAX_CHARS_PER_CHUNK)
+    total_mb = sum(len(l.encode("utf-8")) for l in raw_lines) / 1e6
+    print(
+        f"CPU pre-pass ({CPU_CORES} cores) finished in {time.time() - t_start:.2f}s | "
+        f"{len(raw_lines):,} lines ({total_mb:.2f} MB) -> {len(chunks)} chunks ({MAX_WORKERS} GPU workers)."
+    )
+
+    results: dict[int, list[str]] = {}
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = [
+            pool.submit(process_chunk, idx, len(chunks), ch)
+            for idx, ch in enumerate(chunks, 1)
+        ]
+        for fut in as_completed(futures):
+            idx, valid = fut.result()
+            results[idx] = valid
+
+    all_lines = [ln for idx in sorted(results) for ln in results[idx]]
+    MASTER_INDEX.write_text("\n".join(all_lines) + "\n", encoding="utf-8")
+
+    domains: dict[str, int] = {}
+    for ln in all_lines:
+        m = LINE_RE.match(ln)
+        if m:
+            s, e, dom = int(m.group(1)), int(m.group(2)), m.group(3).lower()
+            domains[dom] = domains.get(dom, 0) + max(1, e - s + 1)
+
+    print(
+        f"\nFinished in {time.time() - t_start:.1f}s -> {MASTER_INDEX} ({len(all_lines)} spans)"
+    )
+    print("Top indexed domains by line count:")
+    for d, cnt in sorted(domains.items(), key=lambda x: -x[1])[:30]:
+        print(f"  {d:28s}: {cnt:,} lines")
+
+
+if __name__ == "__main__":
+    main()

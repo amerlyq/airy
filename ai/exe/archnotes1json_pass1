@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+import json
+import pathlib
+import re
+import time
+import urllib.request
+
+INPUT_FILE = pathlib.Path("../TODO.nou")  # Your 10 MB notes file
+INDEX_DIR = pathlib.Path("./notes_index_chunks")
+MASTER_INDEX = pathlib.Path("./master_index.json")
+
+URL = "http://127.0.0.1:12434" + "/v1/chat/completions"
+MODEL = "qwen3.5-2b"  # Or "qwen3.5-4b" / "qwen3.5-9b"
+MAX_CHARS_PER_CHUNK = 110_000  # ~32K-38K tokens (leaves ~28K room in 64K ctx)
+
+SYSTEM_PROMPT = """You are an architecture note indexer.
+Input lines are formatted as `LINE_NUM| text`.
+Output ONLY a valid JSON array of objects covering contiguous topical blocks. Skip empty lines and pure noise/scratch.
+Schema for each object:
+{
+  "start": <int first line number>,
+  "end": <int last line number>,
+  "domain": "<short canonical kebab-case subsystem tag, e.g. bus-mesh, channel-protocol, cmd-lifecycle, transport-framing, transit-routing, thread-pools, serialization>",
+  "signals": ["<subset of: invariant, tradeoff, option, question, diagram>"],
+  "topic": "<max 10-word summary>"
+}
+Rules:
+- Use consistent kebab-case domain names across sections.
+- Mark "invariant" when lines contain >>>, !, !!, !!!, ==, or =>.
+- Mark "question" when lines contain ?, ???_, or THINK:.
+- Mark "option" when lines contain MAYBE:, ALT:, or BETTER:.
+- Output raw JSON array ONLY (no markdown fences, no commentary)."""
+
+
+def build_numbered_chunks(lines: list[str], max_chars: int) -> list[str]:
+    numbered = [f"{i}| {line}" for i, line in enumerate(lines, 1)]
+    chunks, cur, cur_len = [], [], 0
+    for line in numbered:
+        is_header = bool(re.match(r"^\d+\|\s*%%%?\s+", line))
+        if cur and is_header and cur_len + len(line) > max_chars:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        elif cur and cur_len + len(line) > max_chars * 1.25:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        cur.append(line)
+        cur_len += len(line)
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+def extract_json_array(raw: str) -> list[dict]:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.MULTILINE)
+    start, end = cleaned.find("["), cleaned.rfind("]")
+    if start == -1 or end == -1:
+        return []
+    return json.loads(cleaned[start : end + 1])
+
+
+def main() -> None:
+    INDEX_DIR.mkdir(exist_ok=True)
+    lines = INPUT_FILE.read_text(encoding="utf-8", errors="replace").splitlines(
+        keepends=True
+    )
+    chunks = build_numbered_chunks(lines, MAX_CHARS_PER_CHUNK)
+    print(
+        f"Loaded {len(lines):,} lines ({INPUT_FILE.stat().st_size / 1e6:.2f} MB) -> {len(chunks)} chunks."
+    )
+
+    all_entries: list[dict] = []
+    for idx, chunk in enumerate(chunks, 1):
+        out_file = INDEX_DIR / f"chunk_{idx:04d}.json"
+        if out_file.exists():
+            entries = json.loads(out_file.read_text(encoding="utf-8"))
+            all_entries.extend(entries)
+            print(f"[{idx}/{len(chunks)}] Cached ({len(entries)} blocks)")
+            continue
+
+        t0 = time.time()
+        payload = {
+            "model": MODEL,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": chunk},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 8192,
+        }
+        req = urllib.request.Request(
+            URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            data = json.loads(resp.read())
+
+        raw = data["choices"][0]["message"]["content"]
+        timings = data.get("timings", {})
+        try:
+            entries = extract_json_array(raw)
+        except json.JSONDecodeError as err:
+            (INDEX_DIR / f"chunk_{idx:04d}.raw.txt").write_text(raw, encoding="utf-8")
+            print(f"[{idx}/{len(chunks)}] JSON parse error ({err}) - saved .raw.txt")
+            continue
+
+        out_file.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+        all_entries.extend(entries)
+        dt = time.time() - t0
+        print(
+            f"[{idx}/{len(chunks)}] {len(entries)} blocks | {dt:.1f}s | "
+            f"pp: {timings.get('prompt_per_second', 0):.0f} t/s | "
+            f"tg: {timings.get('predicted_per_second', 0):.0f} t/s"
+        )
+
+    MASTER_INDEX.write_text(json.dumps(all_entries, indent=2), encoding="utf-8")
+    domains: dict[str, int] = {}
+    for e in all_entries:
+        d = e.get("domain", "unknown")
+        domains[d] = domains.get(d, 0) + max(
+            1, int(e.get("end", 0)) - int(e.get("start", 0)) + 1
+        )
+    print("\nTop indexed domains by line count:")
+    for d, cnt in sorted(domains.items(), key=lambda x: -x[1])[:25]:
+        print(f"  {d:28s}: {cnt:,} lines")
+
+
+if __name__ == "__main__":
+    main()

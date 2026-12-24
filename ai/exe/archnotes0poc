@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+import json
+import pathlib
+import re
+import time
+import urllib.request
+
+# Your 10 MB notes file (or concatenate *.txt first)
+INPUT_FILE = pathlib.Path("../TODO.nou")
+OUT_DIR = pathlib.Path("condensed_chunks")
+OUT_DIR.mkdir(exist_ok=True)
+
+URL = "http://127.0.0.1:12434" + "/v1/chat/completions"
+MAX_CHARS_PER_CHUNK = 140_000  # ~40K-45K tokens (leaves plenty of room in 98K ctx)
+
+SYSTEM_PROMPT = """You are an architecture note-condensing compiler.
+The user's notes use symbolic shorthand:
+- `%%%` / `%%`: top-level and sub-topic sections
+- `>>>`, `!`, `!!`, `!!!`, `==`, `=>`: hard invariants, requirements, and consequences
+- `+`, `++`, `-`: pros and cons
+- `MAYBE:`, `ALT:`, `<< BETTER:`, `VIZ:`: alternative designs or examples
+- `?`, `???_`, `THINK:`: unresolved design questions
+- `A :: N : 1 : N`, `A -> B`: cardinality and dataflow pipelines
+
+Task:
+Condense the chunk to ~10-15% of its length WITHOUT losing any technical decision, cardinality, trade-off, or open question.
+Rules:
+1. Preserve the `%%%` and `%%` section hierarchy and exact domain terms (`bus`, `mesh`, `channel`, `protocol`, `transport`, `cmd`, `rsp`, `uid`, `pr_ctx`, etc.).
+2. Group bullets inside each section strictly into:
+   - [INVARIANT] (settled rules/constraints)
+   - [TRADEOFFS] (keep `+` and `-` pairs intact)
+   - [OPTIONS] (MAYBE / ALT / BETTER candidates)
+   - [OPEN_Q] (unresolved `?` / `???_` questions)
+3. Keep exact pipeline arrows (`->`) and cardinality (`::`) formulas verbatim.
+4. Do NOT invent new designs or resolve open questions yet; flag internal contradictions with `[CONFLICT]`."""
+
+
+def split_chunks(text: str, max_chars: int) -> list[str]:
+    sections = re.split(r"(?m)^(?=%%%? )", text)
+    chunks, cur = [], []
+    cur_len = 0
+    for sec in sections:
+        if cur and cur_len + len(sec) > max_chars:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        cur.append(sec)
+        cur_len += len(sec)
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+text = INPUT_FILE.read_text(encoding="utf-8")
+chunks = split_chunks(text, MAX_CHARS_PER_CHUNK)
+print(f"Split {len(text) / 1e6:.2f} MB into {len(chunks)} structural chunks.")
+
+for idx, chunk in enumerate(chunks, 1):
+    out_file = OUT_DIR / f"chunk_{idx:04d}.md"
+    if out_file.exists():
+        print(f"[{idx}/{len(chunks)}] Skipping existing {out_file.name}")
+        continue
+
+    t0 = time.time()
+    payload = {
+        "model": "qwen3.5-9b",
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": chunk},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 16384,
+    }
+    req = urllib.request.Request(
+        URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        data = json.loads(resp.read())
+
+    content = data["choices"][0]["message"]["content"]
+    timings = data.get("timings", {})
+    out_file.write_text(content, encoding="utf-8")
+    dt = time.time() - t0
+    print(
+        f"[{idx}/{len(chunks)}] {len(chunk)} chars -> {len(content)} chars "
+        f"({dt:.1f}s | pp: {timings.get('prompt_per_second', 0):.0f} t/s | "
+        f"tg: {timings.get('predicted_per_second', 0):.1f} t/s)"
+    )

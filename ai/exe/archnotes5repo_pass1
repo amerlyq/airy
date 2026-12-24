@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+import ast
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+import urllib.request
+from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor,
+                                as_completed)
+
+REPO_ROOT = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
+MERGED_CORPUS = pathlib.Path("merged_corpus.txt")
+INDEX_DIR = pathlib.Path("notes_index_chunks")
+MASTER_INDEX = pathlib.Path("master_index.txt")
+
+URL = "http://127.0.0.1:12434" + "/v1/chat/completions"
+MODEL = "lfm2.5-1.2b"
+MAX_WORKERS = 8  # Matches "-np 8 -c 262144" (32K per worker)
+MAX_TOKENS_PER_CHUNK = 16_000  # ~50% of each slot's 32K window
+CPU_CORES = min(32, os.cpu_count() or 16)
+
+# Measured chars/token densities per model (from llama-server prompt_n telemetry)
+# NOU density applies to .nou/doc text chunks; CODE density covers source payloads.
+NOU_CHARS_PER_TOKEN: dict[str, float] = {
+    "qwen4-35b-a3b": 3.21,  # (248K vocab)
+    "qwen3.5-9b": 3.10,
+    "lfm2.5-1.2b": 2.88,  # (65K vocab)
+}
+
+CODE_CHARS_PER_TOKEN: dict[str, float] = {
+    "qwen4-35b-a3b": 3.74,
+    "qwen3.5-9b": 3.60,
+    "lfm2.5-1.2b": 3.34,
+}
+
+# Chronological ordering of your base-36 epoch prefixes (oldest -> newest)
+EPOCH_ORDER = [
+    "6ao",
+    "6aq",
+    "a1p",
+    "a1r",
+    "a8f",
+    "bc5",
+    "c76",
+    "e31",
+    "e59",
+    "eai",
+    "f3j",
+    "g4e",
+    "current",
+]
+
+SKIP_DIR_PARTS = {
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "LICENSES",
+    "demo",
+    "t",
+    "tests",
+    "prompts",
+}
+SKIP_SUFFIXES = {".egg-info"}
+
+DOC_EXTS = {".nou", ".md", ".rst", ".gv", ".dot", ".lisp", ".asd"}
+CODE_EXTS = {".py", ".c", ".h", ".cpp", ".qml"}
+
+RE_INVARIANT = re.compile(r"(?:>>>|!!!?|==|=>)")
+RE_QUESTION = re.compile(r"(?:\?\?\?_|\bTHINK:|\?\s)")
+RE_OPTION = re.compile(r"\b(?:MAYBE|ALT|BETTER|VIZ|SEP):")
+RE_CARDINALITY = re.compile(r"(?:::|->)")
+RE_DEAD_LINE = re.compile(r"^\s*[-=~_*#]{4,}\s*$")
+
+SYSTEM_PROMPT = """You are a fast architecture note indexer for the `miur` file/graph/projection navigator project.
+Input lines are formatted as `LINE_NUM| text` (file/section headers include `[EPOCH: ... | PATH: ... | TAGS: ...]`).
+Output ONE line per contiguous topical block using this exact pipe-delimited format (skip empty/noise lines):
+START..END | domain-tag | signals | short topic summary (max 10 words)
+
+Canonical domain tags (prefer these exact kebab-case names):
+- `core-contracts` (entities, traits, loci, actions, forms, errors)
+- `bus-relay-rpc` (bus, hub, mesh, channel, protocol, transport, zmq, queues, transit, uid)
+- `arena-persist` (arena, slabs, strings, symbols, lmdb, sqlite, state persistence, cache)
+- `projection-nou` (piece-table, nou parser, python/text/classified projections, spans, edits)
+- `runtime-kernel` (kernel, bootstrap, session, history, journal, routes, replay, scheduler, hotreload)
+- `systems-providers` (localfs, elf, proc, pythonrt, pkg, unicode, web, annotation, overlay, editor-open)
+- `tui-ui-render` (tui, curses, panels, vlst, navi, keymap, whichkey, layout, qt6, sdl3, glfw, displaylist)
+- `trace-logging` (trace, hotpath, coldarena, segmentlog, lograce, kpi, introspection)
+- `workflows-dev` (workflows, CLI, packaging, build, iomgr, dev tools)
+
+Rules:
+- `signals`: comma-separated subset of [invariant, tradeoff, option, question, diagram] (use `none` if none).
+- Trust `[TAGS: ...]` hints on section headers when assigning `signals`.
+- Output ONLY index lines, no prose, no markdown fences."""
+
+LINE_RE = re.compile(
+    r"^\s*(\d+)\s*\.\.\s*(\d+)\s*\|\s*([a-zA-Z0-9_-]+)\s*\|\s*([^|]*)\|\s*(.+)$"
+)
+
+
+def detect_epoch(rel_path: str) -> tuple[int, str]:
+    m = re.search(r"(?:^|/)([0-9a-z]{3})_", rel_path)
+    code = m.group(1) if m else "current"
+    if code in EPOCH_ORDER:
+        return EPOCH_ORDER.index(code) + 1, code
+    return len(EPOCH_ORDER), code
+
+
+def infer_domain_from_path(rel_path: str) -> str:
+    p = rel_path.lower()
+    if any(k in p for k in ("arena", "persist", "miurcache", "graphcore")):
+        return "arena-persist"
+    if any(k in p for k in ("projection", "piece_table", "nou_")):
+        return "projection-nou"
+    if any(
+        k in p
+        for k in (
+            "relay",
+            "bus",
+            "zmq",
+            "proto",
+            "rpc",
+            "connector",
+            "uidrv",
+            "topocomm",
+        )
+    ):
+        return "bus-relay-rpc"
+    if any(
+        k in p
+        for k in (
+            "kernel",
+            "runtime",
+            "session",
+            "history",
+            "journal",
+            "cmptmgr",
+            "hotreload",
+        )
+    ):
+        return "runtime-kernel"
+    if any(
+        k in p for k in ("systems/", "miursys", "localfs", "elf", "pythonrt", "proc")
+    ):
+        return "systems-providers"
+    if any(
+        k in p
+        for k in (
+            "tui",
+            "ui/",
+            "uiapps",
+            "uicommon",
+            "view",
+            "miurtui",
+            "miurview",
+            "render",
+            "cursor",
+            "widget",
+        )
+    ):
+        return "tui-ui-render"
+    if any(k in p for k in ("trace", "lograce", "logger", "introspection")):
+        return "trace-logging"
+    if any(
+        k in p
+        for k in ("entity", "form", "command", "ops", "core", "miurcore", "model")
+    ):
+        return "core-contracts"
+    return "workflows-dev"
+
+
+def should_skip(rel_parts: tuple[str, ...], rel_str: str) -> bool:
+    if any(
+        part in SKIP_DIR_PARTS or any(part.endswith(s) for s in SKIP_SUFFIXES)
+        for part in rel_parts
+    ):
+        return True
+    if "g4e_miur_gen/src/legacy" in rel_str:
+        return True
+    if any(part in {"_unused", "_obsolete"} for part in rel_parts):
+        return True
+    return False
+
+
+def collect_repo_files(
+    root: pathlib.Path,
+) -> tuple[list[pathlib.Path], list[pathlib.Path]]:
+    doc_files: list[pathlib.Path] = []
+    code_files: list[pathlib.Path] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root)
+        rel_str = rel.as_posix()
+        if should_skip(rel.parts, rel_str):
+            continue
+        ext = p.suffix.lower()
+        if ext in DOC_EXTS or p.name in {"LICENSE", "RENAME"}:
+            if p.name != "LICENSE":
+                doc_files.append(p)
+        elif ext in CODE_EXTS:
+            code_files.append(p)
+    doc_files.sort(
+        key=lambda p: (detect_epoch(p.relative_to(root).as_posix())[0], p.as_posix())
+    )
+    code_files.sort(
+        key=lambda p: (detect_epoch(p.relative_to(root).as_posix())[0], p.as_posix())
+    )
+    return doc_files, code_files
+
+
+def _index_python_ast(args: tuple[str, int, list[str]]) -> list[str]:
+    """Zero-LLM AST extractor for Python files run across 32 Threadripper cores."""
+    rel_str, start_line, file_lines = args
+    source = "".join(file_lines)
+    domain = infer_domain_from_path(rel_str)
+    _, epoch_code = detect_epoch(rel_str)
+    entries: list[str] = []
+
+    try:
+        tree = ast.parse(source, filename=rel_str)
+    except SyntaxError:
+        end_line = start_line + len(file_lines) - 1
+        return [
+            f"{start_line}..{end_line} | {domain} | code-impl | [{epoch_code}] {rel_str}"
+        ]
+
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            s = start_line + node.lineno - 1
+            e = (
+                start_line
+                + (getattr(node, "end_lineno", node.lineno) or node.lineno)
+                - 1
+            )
+            kind = "class" if isinstance(node, ast.ClassDef) else "fn"
+            bases = ""
+            if isinstance(node, ast.ClassDef) and node.bases:
+                base_names = [ast.unparse(b) for b in node.bases[:3]]
+                bases = f"({', '.join(base_names)})"
+            entries.append(
+                f"{s}..{e} | {domain} | code-impl | [{epoch_code}] {kind} {node.name}{bases} in {rel_str}"
+            )
+
+    if not entries and file_lines:
+        end_line = start_line + len(file_lines) - 1
+        entries.append(
+            f"{start_line}..{end_line} | {domain} | code-impl | [{epoch_code}] module {rel_str}"
+        )
+    return entries
+
+
+def _analyze_doc_section(sec_lines: list[tuple[int, str]]) -> list[str]:
+    if not sec_lines:
+        return []
+    body = "".join(txt for _, txt in sec_lines)
+    tags: list[str] = []
+    if RE_INVARIANT.search(body):
+        tags.append("invariant")
+    if RE_QUESTION.search(body):
+        tags.append("question")
+    if RE_OPTION.search(body):
+        tags.append("option")
+    if RE_CARDINALITY.search(body):
+        tags.append("diagram")
+
+    out: list[str] = []
+    for idx, (lineno, txt) in enumerate(sec_lines):
+        if RE_DEAD_LINE.match(txt):
+            continue
+        if idx == 0 and tags and re.match(r"^\s*(?:%%%?|#+)\s+", txt):
+            txt = f"{txt.rstrip()} [TAGS: {','.join(tags)}]\n"
+        out.append(f"{lineno}| {txt}")
+    return out
+
+
+def build_doc_chunks(numbered_lines: list[str], max_chars: int) -> list[str]:
+    chunks, cur, cur_len = [], [], 0
+    for line in numbered_lines:
+        is_header = bool(re.match(r"^\d+\|\s*(?:%%%?|#)\s+", line))
+        if cur and is_header and cur_len + len(line) > max_chars:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        elif cur and cur_len + len(line) > max_chars * 1.25:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        cur.append(line)
+        cur_len += len(line)
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+def process_doc_chunk(idx: int, total: int, chunk: str) -> tuple[int, list[str]]:
+    out_file = INDEX_DIR / f"chunk_{idx:04d}.txt"
+    if out_file.exists():
+        valid = [
+            ln.strip()
+            for ln in out_file.read_text(encoding="utf-8").splitlines()
+            if LINE_RE.match(ln)
+        ]
+        return idx, valid
+
+    t0 = time.time()
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": chunk},
+        ],
+        "temperature": 0.0,
+        "max_tokens": 4096,
+    }
+    req = urllib.request.Request(
+        URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        data = json.loads(resp.read())
+
+    raw = data["choices"][0]["message"]["content"]
+    timings = data.get("timings", {})
+    valid = [ln.strip() for ln in raw.splitlines() if LINE_RE.match(ln)]
+    out_file.write_text("\n".join(valid) + "\n", encoding="utf-8")
+    print(
+        f"[{idx}/{total}] {len(valid)} blocks | {time.time() - t0:.1f}s | "
+        f"pp: {timings.get('prompt_per_second', 0):.0f} t/s | "
+        f"tg: {timings.get('predicted_per_second', 0):.0f} t/s"
+    )
+    return idx, valid
+
+
+def main() -> None:
+    INDEX_DIR.mkdir(exist_ok=True)
+    t_start = time.time()
+    doc_files, code_files = collect_repo_files(REPO_ROOT)
+
+    corpus_lines: list[str] = []
+    doc_numbered_input: list[tuple[int, str]] = []
+    py_tasks: list[tuple[str, int, list[str]]] = []
+    direct_code_entries: list[str] = []
+
+    for p in doc_files:
+        rel_str = p.relative_to(REPO_ROOT).as_posix()
+        rank, epoch_code = detect_epoch(rel_str)
+        header = f"\n%%% [EPOCH: {rank:02d}/{epoch_code} | KIND: DOC | PATH: {rel_str}] %%%\n"
+        corpus_lines.append(header)
+        doc_numbered_input.append((len(corpus_lines), header))
+
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if not text.endswith("\n"):
+            text += "\n"
+        for line in text.splitlines(keepends=True):
+            corpus_lines.append(line)
+            doc_numbered_input.append((len(corpus_lines), line))
+
+    for p in code_files:
+        rel_str = p.relative_to(REPO_ROOT).as_posix()
+        rank, epoch_code = detect_epoch(rel_str)
+        header = f"\n%%% [EPOCH: {rank:02d}/{epoch_code} | KIND: CODE | PATH: {rel_str}] %%%\n"
+        corpus_lines.append(header)
+        start_line = len(corpus_lines) + 1
+
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if not text.endswith("\n"):
+            text += "\n"
+        flines = text.splitlines(keepends=True)
+        corpus_lines.extend(flines)
+        end_line = len(corpus_lines)
+
+        if p.suffix.lower() == ".py" and flines:
+            py_tasks.append((rel_str, start_line, flines))
+        elif flines:
+            dom = infer_domain_from_path(rel_str)
+            direct_code_entries.append(
+                f"{start_line}..{end_line} | {dom} | code-impl | [{epoch_code}] {rel_str}"
+            )
+
+    MERGED_CORPUS.write_text("".join(corpus_lines), encoding="utf-8")
+
+    sections: list[list[tuple[int, str]]] = []
+    cur_sec: list[tuple[int, str]] = []
+    for lineno, txt in doc_numbered_input:
+        if cur_sec and re.match(r"^\s*(?:%%%?|#)\s+", txt):
+            sections.append(cur_sec)
+            cur_sec = []
+        cur_sec.append((lineno, txt))
+    if cur_sec:
+        sections.append(cur_sec)
+
+    with ProcessPoolExecutor(max_workers=CPU_CORES) as pool:
+        ast_nested = list(
+            pool.map(
+                _index_python_ast,
+                py_tasks,
+                chunksize=max(1, len(py_tasks) // CPU_CORES),
+            )
+        )
+        doc_nested = list(
+            pool.map(
+                _analyze_doc_section,
+                sections,
+                chunksize=max(1, len(sections) // CPU_CORES),
+            )
+        )
+
+    ast_entries = [item for sub in ast_nested for item in sub] + direct_code_entries
+    doc_tagged_lines = [ln for sec in doc_nested for ln in sec]
+
+    # Doc chunks go to the LLM: budget chars via the per-model NOU density
+    doc_cpt = NOU_CHARS_PER_TOKEN.get(MODEL, 2.88)
+    doc_max_chars = int(MAX_TOKENS_PER_CHUNK * doc_cpt)
+    doc_chunks = build_doc_chunks(doc_tagged_lines, doc_max_chars)
+
+    print(
+        f"CPU pass ({CPU_CORES} cores) in {time.time() - t_start:.2f}s | "
+        f"{len(doc_files)} docs -> {len(doc_chunks)} GPU chunks "
+        f"({MAX_TOKENS_PER_CHUNK} tok cap, cpt={doc_cpt}) | "
+        f"{len(code_files)} code files -> {len(ast_entries)} AST symbols indexed directly."
+    )
+
+    results: dict[int, list[str]] = {}
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = [
+            pool.submit(process_doc_chunk, idx, len(doc_chunks), ch)
+            for idx, ch in enumerate(doc_chunks, 1)
+        ]
+        for fut in as_completed(futures):
+            idx, valid = fut.result()
+            results[idx] = valid
+
+    doc_entries = [ln for idx in sorted(results) for ln in results[idx]]
+    all_entries = doc_entries + ast_entries
+    all_entries.sort(key=lambda ln: int(LINE_RE.match(ln).group(1)))  # type: ignore[union-attr]
+    MASTER_INDEX.write_text("\n".join(all_entries) + "\n", encoding="utf-8")
+
+    domains: dict[str, int] = {}
+    for ln in all_entries:
+        m = LINE_RE.match(ln)
+        if m:
+            s, e, dom = int(m.group(1)), int(m.group(2)), m.group(3).lower()
+            domains[dom] = domains.get(dom, 0) + max(1, e - s + 1)
+
+    print(
+        f"\nFinished in {time.time() - t_start:.1f}s -> {MASTER_INDEX} ({len(all_entries)} total spans)"
+    )
+    print("Indexed domains by line count:")
+    for d, cnt in sorted(domains.items(), key=lambda x: -x[1]):
+        print(f"  {d:24s}: {cnt:,} lines")
+
+
+if __name__ == "__main__":
+    main()

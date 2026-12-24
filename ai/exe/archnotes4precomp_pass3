@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+import json
+import pathlib
+import time
+import urllib.request
+
+SPECS_DIR = pathlib.Path("subsystem_specs")
+INTERMEDIATE_DIR = pathlib.Path("reconcile_batches")
+FINAL_OUTPUT = pathlib.Path("MASTER_ARCHITECTURE_AND_ROADMAP.md")
+
+URL = "http://127.0.0.1:12434" + "/v1/chat/completions"
+MODEL = "qwen4-35b-a3b"
+MAX_CHARS_PER_CALL = (
+    180_000  # ~60K-65K tokens (leaves ~33K tokens for deep thinking + output)
+)
+
+BATCH_RECONCILE_PROMPT = """You are a principal systems architect reconciling multiple subsystem specifications into a unified intermediate architecture brief.
+Rules:
+1. Eliminate duplicate requirements across subsystems while preserving every unique technical constraint, cardinality (`::`), and dataflow (`->`).
+2. Explicitly resolve any cross-subsystem contradictions (e.g., mismatched ownership of queues, serialization, `uid` routing, or threading) in favor of the strictest, cleanest architectural boundary—noting what was unified.
+3. Preserve all unresolved `???_` open questions that still require human sign-off.
+4. Keep output dense, structured Markdown."""
+
+FINAL_MASTER_PROMPT = """You are a principal systems architect producing the final, authoritative, non-contradictory master blueprint and implementation checklist for a cohesive application.
+
+Using the provided subsystem specifications, synthesize **`MASTER_ARCHITECTURE_AND_ROADMAP.md`** with these exact sections:
+
+1. **System Overview & Core Architectural Invariants**
+   - Unify the overarching paradigm (e.g., Hub / Bus / Channel / Protocol / Transport / Executor layers) into one crystal-clear set of non-negotiable rules.
+2. **Component & Interface Contracts**
+   - Define each core module's exact responsibilities, cardinality (`::`), dataflow pipelines (`->`), threading/async ownership, and strict boundaries (what each layer MUST NOT know).
+3. **Cross-Subsystem Contradictions Resolved**
+   - Explicitly list every conflict found across the separate subsystem drafts and state the single unified decision adopted.
+4. **Remaining Open Decisions (Human Sign-Off Required)**
+   - List only genuine unresolved `???_` architectural forks with concise pros/cons and your recommended default.
+5. **Phased Implementation Checklist (Convergent Build Order)**
+   - Order tasks strictly by dependency (Phase 0: Core Types & Protocols -> Phase 1: Transport & Framing -> Phase 2: Bus/Dispatcher & Queues -> Phase 3: Executor & Worker Pools -> Phase 4: Transit Routing, Dynamic Load & Hot-Reload).
+   - Format every task as an actionable `- [ ]` checkbox item with clear acceptance criteria."""
+
+
+def call_qwen4(system_prompt: str, user_content: str, label: str) -> str:
+    t0 = time.time()
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        "temperature": 0.6,
+        "max_tokens": 16384,
+    }
+    req = urllib.request.Request(
+        URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=1800) as resp:
+        data = json.loads(resp.read())
+
+    timings = data.get("timings", {})
+    print(
+        f"  [{label}] done in {time.time() - t0:.1f}s | "
+        f"pp: {timings.get('prompt_per_second', 0):.0f} t/s | "
+        f"tg: {timings.get('predicted_per_second', 0):.1f} t/s"
+    )
+    return data["choices"][0]["message"]["content"]
+
+
+def pack_documents(docs: list[tuple[str, str]], max_chars: int) -> list[str]:
+    batches, cur, cur_len = [], [], 0
+    for name, body in docs:
+        block = f"# SUBSYSTEM SPEC: {name}\n\n{body}\n"
+        if cur and cur_len + len(block) > max_chars:
+            batches.append("\n---\n\n".join(cur))
+            cur, cur_len = [], 0
+        cur.append(block)
+        cur_len += len(block)
+    if cur:
+        batches.append("\n---\n\n".join(cur))
+    return batches
+
+
+def main() -> None:
+    spec_files = sorted(SPECS_DIR.glob("*.md"))
+    if not spec_files:
+        raise FileNotFoundError(
+            f"No .md files found in {SPECS_DIR}. Run pass2_extract_specs.py first."
+        )
+
+    docs = [(f.stem, f.read_text(encoding="utf-8")) for f in spec_files]
+    total_chars = sum(len(b) for _, b in docs)
+    print(f"Loaded {len(docs)} subsystem specs ({total_chars / 1e3:.1f} KB total).")
+
+    batches = pack_documents(docs, MAX_CHARS_PER_CALL)
+
+    if len(batches) == 1:
+        print("All subsystem specs fit in a single 98K-context synthesis pass!")
+        final_md = call_qwen4(FINAL_MASTER_PROMPT, batches[0], "Final Master Synthesis")
+    else:
+        print(
+            f"Specs span {len(batches)} context batches -> running hierarchical reconciliation first..."
+        )
+        INTERMEDIATE_DIR.mkdir(exist_ok=True)
+        merged_docs: list[tuple[str, str]] = []
+        for idx, batch in enumerate(batches, 1):
+            batch_file = INTERMEDIATE_DIR / f"reconciled_batch_{idx:02d}.md"
+            if batch_file.exists():
+                print(f"  [Batch {idx}/{len(batches)}] Loaded cached {batch_file.name}")
+                res = batch_file.read_text(encoding="utf-8")
+            else:
+                res = call_qwen4(
+                    BATCH_RECONCILE_PROMPT,
+                    f"Reconcile Batch {idx}/{len(batches)}:\n\n{batch}",
+                    f"Batch {idx}/{len(batches)}",
+                )
+                batch_file.write_text(res, encoding="utf-8")
+            merged_docs.append((f"merged_group_{idx:02d}", res))
+
+        combined = "\n\n---\n\n".join(
+            f"# {name}\n\n{body}" for name, body in merged_docs
+        )
+        final_md = call_qwen4(FINAL_MASTER_PROMPT, combined, "Final Master Synthesis")
+
+    FINAL_OUTPUT.write_text(final_md, encoding="utf-8")
+    print(
+        f"\nSaved unified architecture & roadmap -> {FINAL_OUTPUT} ({FINAL_OUTPUT.stat().st_size / 1e3:.1f} KB)"
+    )
+
+
+if __name__ == "__main__":
+    main()

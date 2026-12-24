@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+import json
+import pathlib
+import time
+import urllib.request
+
+SPECS_DIR = pathlib.Path("subsystem_specs")
+INTERMEDIATE_DIR = pathlib.Path("reconcile_batches")
+FINAL_OUTPUT = pathlib.Path("MASTER_ARCHITECTURE_AND_ROADMAP.md")
+
+URL = "http://127.0.0.1:12434" + "/v1/chat/completions"
+MODEL = "qwen4-35b-a3b"
+MAX_CHARS_PER_CALL = 150_000  # ~48K tokens (=96K ctx; +thinking +output)
+
+BATCH_RECONCILE_PROMPT = """You are a principal systems architect reconciling multiple `miur` subsystem specifications into a unified intermediate brief.
+Rules:
+1. Preserve every unique invariant, cardinality (`::`), dataflow (`->`), user-facing feature, and keybinding across subsystems.
+2. Resolve cross-subsystem contradictions in favor of the latest epoch (`g4e` / `current`) and the cleanest modular boundary (`miurcore` / `miurcache` / `miursys` / `miurview` / `miurapp`).
+3. Keep all unresolved `???_` open questions visible for human sign-off.
+4. Output dense, structured Markdown."""
+
+FINAL_MASTER_PROMPT = """You are a principal systems architect producing the authoritative, non-contradictory master specification and implementation roadmap for the new `miur` reimplementation (Python 3.14+ + C23 `miurcache` extension).
+
+Synthesize **`MASTER_ARCHITECTURE_AND_ROADMAP.md`** with these exact sections:
+
+1. **Core Architectural Paradigm & Non-Negotiable Invariants**
+   - Unify the entity/node model, projection pipeline (`piece_table` / `.nou` / AST / text), rowkey identity contract, arena/cache tiering, and bus/channel/RPC transport rules.
+2. **Package & Module Boundaries (`pkg/*` Mapping)**
+   - Map every responsibility cleanly across `miurcore`, `miurcache` (C23 core + Python bindings), `miursys` (`localfs`, `elf`, `proc`, `pythonrt`, `pkg`, `unicode`, `web`, `annotation`, `overlay`, `workflow`), `miurview` (virtual lists, transforms, sort/filter/flatten), `miurtui` (Miller columns / 5-panel layout, keymap/whichkey, renderers), and `miurapp` (CLI, headless, RPC server/client, session/trace).
+3. **Complete User-Facing Feature, System & Keybinding Inventory**
+   - Exhaustively list every provider, view transform, editing mode, external integration (`nvim`, `shell`, `grep`, `xclip`, `jupyter`), and key sequence so zero capabilities from prior attempts are forgotten.
+4. **Chronological Evolution & Resolved Contradictions**
+   - Document major architectural forks resolved across epochs (`6ao` -> `6aq` -> `a1p` -> `bc5` -> `f3j` -> `g4e` -> `current`), plus rescued unimplemented `.nou` ideas.
+5. **Remaining Open Decisions (`???_` Human Sign-Off Required)**
+   - List genuine unresolved design forks with concise trade-offs and recommended defaults.
+6. **Phased Implementation Checklist (Convergent Build Order)**
+   - Order `- [ ]` tasks strictly by dependency (Phase 0: `miurcore` & `miurcache` C23/Python -> Phase 1: `miurview` & Projections -> Phase 2: `miursys` Providers -> Phase 3: Runtime, Session, Replay & Trace -> Phase 4: `miurtui` & RPC Frontends -> Phase 5: External Integrations & Packaging)."""
+
+
+def call_qwen4(system_prompt: str, user_content: str, label: str) -> str:
+    t0 = time.time()
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        "temperature": 0.6,
+        "max_tokens": 16384,
+    }
+    req = urllib.request.Request(
+        URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=1800) as resp:
+        data = json.loads(resp.read())
+
+    timings = data.get("timings", {})
+    print(
+        f"  [{label}] done in {time.time() - t0:.1f}s | "
+        f"pp: {timings.get('prompt_per_second', 0):.0f} t/s | "
+        f"tg: {timings.get('predicted_per_second', 0):.1f} t/s"
+    )
+    return data["choices"][0]["message"]["content"]
+
+
+def pack_documents(docs: list[tuple[str, str]], max_chars: int) -> list[str]:
+    batches, cur, cur_len = [], [], 0
+    for name, body in docs:
+        block = f"# SUBSYSTEM SPEC: {name}\n\n{body}\n"
+        if cur and cur_len + len(block) > max_chars:
+            batches.append("\n---\n\n".join(cur))
+            cur, cur_len = [], 0
+        cur.append(block)
+        cur_len += len(block)
+    if cur:
+        batches.append("\n---\n\n".join(cur))
+    return batches
+
+
+def main() -> None:
+    spec_files = sorted(SPECS_DIR.glob("*.md"))
+    if not spec_files:
+        raise FileNotFoundError(
+            f"No .md files found in {SPECS_DIR}. Run pass2_extract_specs.py first."
+        )
+
+    docs = [(f.stem, f.read_text(encoding="utf-8")) for f in spec_files]
+    total_chars = sum(len(b) for _, b in docs)
+    print(f"Loaded {len(docs)} subsystem specs ({total_chars / 1e3:.1f} KB total).")
+
+    batches = pack_documents(docs, MAX_CHARS_PER_CALL)
+
+    if len(batches) == 1:
+        final_md = call_qwen4(FINAL_MASTER_PROMPT, batches[0], "Final Master Synthesis")
+    else:
+        INTERMEDIATE_DIR.mkdir(exist_ok=True)
+        merged_docs: list[tuple[str, str]] = []
+        for idx, batch in enumerate(batches, 1):
+            batch_file = INTERMEDIATE_DIR / f"reconciled_batch_{idx:02d}.md"
+            if batch_file.exists():
+                res = batch_file.read_text(encoding="utf-8")
+            else:
+                res = call_qwen4(
+                    BATCH_RECONCILE_PROMPT,
+                    f"Reconcile Batch {idx}/{len(batches)}:\n\n{batch}",
+                    f"Batch {idx}/{len(batches)}",
+                )
+                batch_file.write_text(res, encoding="utf-8")
+            merged_docs.append((f"merged_group_{idx:02d}", res))
+
+        combined = "\n\n---\n\n".join(
+            f"# {name}\n\n{body}" for name, body in merged_docs
+        )
+        final_md = call_qwen4(FINAL_MASTER_PROMPT, combined, "Final Master Synthesis")
+
+    FINAL_OUTPUT.write_text(final_md, encoding="utf-8")
+    print(
+        f"\nSaved unified architecture & roadmap -> {FINAL_OUTPUT} ({FINAL_OUTPUT.stat().st_size / 1e3:.1f} KB)"
+    )
+
+
+if __name__ == "__main__":
+    main()

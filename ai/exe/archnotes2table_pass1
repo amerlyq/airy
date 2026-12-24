@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+import json
+import pathlib
+import re
+import time
+import urllib.request
+
+INPUT_FILE = pathlib.Path("../TODO.nou")  # Your 10 MB notes file
+INDEX_DIR = pathlib.Path("./notes_index_chunks")
+MASTER_INDEX = pathlib.Path("./master_index.txt")
+
+URL = "http://127.0.0.1:12434" + "/v1/chat/completions"
+MODEL = "lfm2.5-1.2b"  # Or "qwen3.5-2b"
+MAX_CHARS_PER_CHUNK = 110_000
+
+SYSTEM_PROMPT = """You are a fast architecture note indexer.
+Input lines are formatted as `LINE_NUM| text`.
+Output ONE line per contiguous topical block using this exact pipe-delimited format (skip empty/noise lines):
+START..END | domain-tag | signals | short topic summary (max 10 words)
+
+Example:
+1..14 | bus-mesh | invariant,tradeoff | Mesh vs bus virtual pool registration
+16..42 | cmd-queues | invariant,question | Where to embed queues for sync vs async cmds
+
+Rules:
+- `domain-tag`: short canonical kebab-case subsystem name (e.g. bus-mesh, channel-protocol, cmd-lifecycle, transport-framing, transit-routing, thread-pools).
+- `signals`: comma-separated subset of [invariant, tradeoff, option, question, diagram] (use `none` if none).
+- Output ONLY index lines, no prose, no markdown fences."""
+
+LINE_RE = re.compile(
+    r"^\s*(\d+)\s*\.\.\s*(\d+)\s*\|\s*([a-zA-Z0-9_-]+)\s*\|\s*([^|]*)\|\s*(.+)$"
+)
+
+
+def build_numbered_chunks(lines: list[str], max_chars: int) -> list[str]:
+    numbered = [f"{i}| {line}" for i, line in enumerate(lines, 1)]
+    chunks, cur, cur_len = [], [], 0
+    for line in numbered:
+        is_header = bool(re.match(r"^\d+\|\s*%%%?\s+", line))
+        if cur and is_header and cur_len + len(line) > max_chars:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        elif cur and cur_len + len(line) > max_chars * 1.25:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        cur.append(line)
+        cur_len += len(line)
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+def main() -> None:
+    INDEX_DIR.mkdir(exist_ok=True)
+    lines = INPUT_FILE.read_text(encoding="utf-8", errors="replace").splitlines(
+        keepends=True
+    )
+    chunks = build_numbered_chunks(lines, MAX_CHARS_PER_CHUNK)
+    print(
+        f"Loaded {len(lines):,} lines ({INPUT_FILE.stat().st_size / 1e6:.2f} MB) -> {len(chunks)} chunks."
+    )
+
+    all_lines: list[str] = []
+    for idx, chunk in enumerate(chunks, 1):
+        out_file = INDEX_DIR / f"chunk_{idx:04d}.txt"
+        if out_file.exists():
+            valid = [
+                ln
+                for ln in out_file.read_text(encoding="utf-8").splitlines()
+                if LINE_RE.match(ln)
+            ]
+            all_lines.extend(valid)
+            print(f"[{idx}/{len(chunks)}] Cached ({len(valid)} blocks)")
+            continue
+
+        t0 = time.time()
+        payload = {
+            "model": MODEL,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": chunk},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 4096,
+        }
+        req = urllib.request.Request(
+            URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            data = json.loads(resp.read())
+
+        raw = data["choices"][0]["message"]["content"]
+        timings = data.get("timings", {})
+        valid = [ln.strip() for ln in raw.splitlines() if LINE_RE.match(ln)]
+        out_file.write_text("\n".join(valid) + "\n", encoding="utf-8")
+        all_lines.extend(valid)
+        dt = time.time() - t0
+        print(
+            f"[{idx}/{len(chunks)}] {len(valid)} blocks | {dt:.1f}s | "
+            f"pp: {timings.get('prompt_per_second', 0):.0f} t/s | "
+            f"tg: {timings.get('predicted_per_second', 0):.0f} t/s"
+        )
+
+    MASTER_INDEX.write_text("\n".join(all_lines) + "\n", encoding="utf-8")
+    domains: dict[str, int] = {}
+    for ln in all_lines:
+        m = LINE_RE.match(ln)
+        if m:
+            s, e, dom = int(m.group(1)), int(m.group(2)), m.group(3).lower()
+            domains[dom] = domains.get(dom, 0) + max(1, e - s + 1)
+    print("\nTop indexed domains by line count:")
+    for d, cnt in sorted(domains.items(), key=lambda x: -x[1])[:25]:
+        print(f"  {d:28s}: {cnt:,} lines")
+
+
+if __name__ == "__main__":
+    main()
