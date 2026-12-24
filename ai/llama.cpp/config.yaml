@@ -12,6 +12,7 @@ hooks:
   on_startup:
     preload:
       - "qwen4-35b-a3b"
+      # - "qwen3.5-2b"
       # - "lfm2.5-1.2b"
 
 
@@ -87,6 +88,7 @@ models:
       --repeat-penalty 1.0
 
   # 2. Fast Pure-VRAM Mode: Qwen3.5-9B (98K Context, Non-Thinking Default for Snappy Edits)
+  # -np 2 -c 196608
   "qwen3.5-9b":
     cmd: >
       /usr/bin/llama-server
@@ -94,8 +96,7 @@ models:
       --port ${PORT}
       --cors-origins localhost
       -ngl all
-      -np 2
-      -c 196608
+      -np 4 -c 262144
       -b 2048 -ub 2048
       -ctk q8_0 -ctv q8_0
       --flash-attn on
@@ -107,23 +108,22 @@ models:
       --min-p 0.0
       --repeat-penalty 1.0
 
-  # "qwen3.5-2b":
-  #   cmd: >
-  #     /usr/bin/llama-server
-  #     -m /var/lib/llama-models/qwen3.5-2b/Qwen3.5-2B-UD-Q4_K_XL.gguf
-  #     --port ${PORT}
-  #     --cors-origins localhost
-  #     -ngl all
-  #     -np 1
-  #     -c 65536
-  #     -b 4096 -ub 2048
-  #     -ctk q8_0 -ctv q8_0
-  #     --flash-attn on
-  #     --jinja
-  #     --reasoning off
-  #     --temp 0.0
-  #     --top-k 20
-  #     --repeat-penalty 1.0
+  "qwen3.5-2b":
+    cmd: >
+      /usr/bin/llama-server
+      -m /var/lib/llama-models/qwen3.5-2b/Qwen3.5-2B-UD-Q4_K_XL.gguf
+      --port ${PORT}
+      --cors-origins localhost
+      -ngl all
+      -np 6 -c 393216
+      -b 4096 -ub 2048
+      -ctk q8_0 -ctv q8_0
+      --flash-attn on
+      --jinja
+      --reasoning off
+      --temp 0.0
+      --top-k 20
+      --repeat-penalty 1.0
 
   # "lfm2.5-2.6b":
   #   cmd: >

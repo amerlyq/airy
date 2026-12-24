@@ -6,9 +6,12 @@ import pathlib
 import re
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor,
                                 as_completed)
+from typing import Any
 
 REPO_ROOT = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
 MERGED_CORPUS = pathlib.Path("merged_corpus.txt")
@@ -16,8 +19,22 @@ INDEX_DIR = pathlib.Path("notes_index_chunks")
 MASTER_INDEX = pathlib.Path("master_index.txt")
 
 URL = "http://127.0.0.1:12434" + "/v1/chat/completions"
-MODEL = "lfm2.5-1.2b"
+# Single hardcoded model for both passes (measured on this box, Dec 2026):
+# lfm2.5-1.2b and qwen3.5-2b cannot hold the pipe-format contract on real
+# chunks (they collapse/echo); qwen3.5-9b is the only one that yields valid
+# index lines. Batches here are small (a handful of chunks), so a failover
+# chain would cost more in model swaps than it saves -- hardcode instead.
+# Summarization uses the SAME model to avoid swapping back and forth per file.
+INDEX_MODEL = "qwen3.5-9b"
+# Fast-model pass: enrich every AST symbol with a short purpose note so the
+# later qwen4 grouping stage is not misled by bare function names. Free-form
+# short text (no pipe format), so tiny models suffice.
+FAST_MODELS = ["lfm2.5-1.2b", "qwen3.5-2b"]
+FAST_MAX_PER_FILE = 12  # cap symbols summarized per file (keeps batches small)
+AST_CHUNK_TOKENS = 3_000  # ~10KB of source per AST-enrich request
+AST_MAX_WORKERS = 16  # upper bound; actual value is server's total_slots (queried)
 MAX_WORKERS = 8  # Matches "-np 8 -c 262144" (32K per worker)
+N_CTX = 32_768  # llama-server slot size
 MAX_TOKENS_PER_CHUNK = 16_000  # ~50% of each slot's 32K window
 CPU_CORES = min(32, os.cpu_count() or 16)
 
@@ -70,6 +87,13 @@ SKIP_SUFFIXES = {".egg-info"}
 DOC_EXTS = {".nou", ".md", ".rst", ".gv", ".dot", ".lisp", ".asd"}
 CODE_EXTS = {".py", ".c", ".h", ".cpp", ".qml"}
 
+SUMMARIZER_PROMPT = """You are a code purpose annotator for the `miur` project index.
+The user message contains one file header `%%% [EPOCH: ... | KIND: CODE | PATH: ...] %%%`
+followed by the file source. Reply with exactly ONE line:
+START..END | core-contracts | none | <purpose: what this file does, max 12 words>
+Use the line numbers already present in the source (the first source line's number
+is START, the last is END). Output ONLY that one line, no prose, no markdown fences."""
+
 RE_INVARIANT = re.compile(r"(?:>>>|!!!?|==|=>)")
 RE_QUESTION = re.compile(r"(?:\?\?\?_|\bTHINK:|\?\s)")
 RE_OPTION = re.compile(r"\b(?:MAYBE|ALT|BETTER|VIZ|SEP):")
@@ -95,6 +119,9 @@ Canonical domain tags (prefer these exact kebab-case names):
 Rules:
 - `signals`: comma-separated subset of [invariant, tradeoff, option, question, diagram] (use `none` if none).
 - Trust `[TAGS: ...]` hints on section headers when assigning `signals`.
+- START and END are the FIRST and LAST input line numbers of the block, written as
+  digits. Never output the literal words START or END -- a line like
+  `4..73 | core-contracts | none | FLV parser specs and CLI usage` is correct.
 - Output ONLY index lines, no prose, no markdown fences."""
 
 LINE_RE = re.compile(
@@ -213,6 +240,320 @@ def collect_repo_files(
     return doc_files, code_files
 
 
+RE_SUMMARY = re.compile(
+    r"^\s*(\d+)\s*\.\.\s*(\d+)\s*\|\s*([a-zA-Z0-9_-]+)\s*\|\s*([^|]*)\|\s*(.+)$"
+)
+
+
+def _run_code_summaries(
+    doc_files: list[pathlib.Path],
+    code_files: list[pathlib.Path],
+    py_tasks: list[tuple[str, int, list[str]]],
+    direct_code_entries: list[str],
+) -> list[str]:
+    """Pass 2: ask INDEX_MODEL for a one-line purpose per code file.
+
+    Same model as the doc-index pass on purpose: swapping to a bigger model
+    and back for every file would dominate runtime on small repos. These
+    semantic anchors let a later analysis stage group chunks by meaning.
+    """
+    code_cpt = CODE_CHARS_PER_TOKEN.get(INDEX_MODEL, 3.60)
+    budget = int((N_CTX - 512 - 1200) * code_cpt)
+    head_share = budget // 3  # keep room for tail + formatting
+
+    # Files that already got AST entries skip summaries; summarize the rest.
+    ast_covered = {rel for rel, _, _ in py_tasks}
+    targets: list[tuple[str, int, list[str]]] = []  # (rel, start_line, lines)
+    corpus = MERGED_CORPUS.read_text(encoding="utf-8").splitlines(keepends=True)
+    line_re_hdr = re.compile(r"%%% \[EPOCH: \d+/\S+ \| KIND: CODE \| PATH: (.+?)\] %%%")
+    i = 0
+    while i < len(corpus):
+        m = line_re_hdr.match(corpus[i])
+        if m:
+            rel = m.group(1)
+            if rel not in ast_covered:
+                j = i + 1
+                while j < len(corpus) and not corpus[j].startswith("%%% [EPOCH:"):
+                    j += 1
+                targets.append((rel, i + 1, corpus[i + 1 : j]))
+        i += 1
+
+    entries: list[str] = []
+    for rel, start_line, flines in targets:
+        text = "".join(flines)
+        if len(text) > budget:
+            head = text[:head_share]
+            tail = text[-(budget - head_share) :]
+            text = head + "\n...[truncated]...\n" + tail
+        cache = INDEX_DIR / f"summary_{rel.replace('/', '_')}.txt"
+        if cache.exists():
+            cached = cache.read_text(encoding="utf-8").strip()
+            if RE_SUMMARY.match(cached):
+                entries.append(cached)
+                continue
+        try:
+            data = _chat(INDEX_MODEL, text, max_tokens=256, system=SUMMARIZER_PROMPT)
+            msg = data["choices"][0]["message"]
+            raw = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
+            line = next(
+                (ln.strip() for ln in raw.splitlines() if RE_SUMMARY.match(ln)), None
+            )
+            if line is None:
+                dom = infer_domain_from_path(rel)
+                _, epoch = detect_epoch(rel)
+                end = start_line + max(0, len(flines) - 1)
+                line = f"{start_line}..{end} | {dom} | code-impl | [{epoch}] {rel}"
+            # Force the epoch tag into the summary line for format consistency.
+            m2 = LINE_RE.match(line)
+            if m2 and "[" not in m2.group(4):
+                _, epoch = detect_epoch(rel)
+                line = f"{m2.group(1)}..{m2.group(2)} | {m2.group(3)} | [{epoch}] {m2.group(4).strip()}"
+            cache.write_text(line + "\n", encoding="utf-8")
+            entries.append(line)
+            print(f"[summary] {rel}: {line.split('|', 1)[1].strip()}")
+        except Exception as err:
+            print(f"WARNING: summary failed for {rel}: {err}", file=sys.stderr)
+    return entries
+
+
+FAST_SUMMARY_PROMPT = """You annotate source code symbols for a code index.
+The user message contains a Python file with `%%% SYMBOL ... %%%` markers before
+interesting definitions. For EACH marker, reply with one line:
+SYMBOL <name> | <purpose: what it actually does, max 8 words>
+Judge behavior from the code, not just the name. Output ONLY those lines,
+no prose, no markdown fences."""
+
+RE_FAST_SYM = re.compile(r"^SYMBOL\s+(\S+)\s*\|\s*(.+)$")
+
+
+def _server_total_slots(model: str) -> int | None:
+    """Query llama-swap's proxy of llama-server /props for the model's slot count.
+
+    Returns `total_slots` (i.e. the server's -np) or None if unreachable.
+    """
+    try:
+        req = urllib.request.Request(
+            f"{URL.rsplit('/v1/', 1)[0]}/props?model={urllib.parse.quote(model)}"
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            props = json.loads(resp.read())
+        slots = int(props.get("total_slots", 0))
+        return slots if slots > 0 else None
+    except Exception:
+        return None
+
+
+def _enrich_ast_with_fast_model(
+    py_tasks: list[tuple[str, int, list[str]]],
+) -> dict[tuple[str, int], str]:
+    """Map (rel_path, start_line) -> short purpose note via fast models.
+
+    Runs concurrently across files/chunks; reports throughput so the server
+    -np setting can be tuned. Falls back to the second fast model when one
+    returns nothing parsable, and to no note at all when both fail.
+    """
+    # Build marked-source chunks: each symbol gets a `%%% SYMBOL name @line %%%`
+    # marker plus its source slice; chunks are bounded by AST_CHUNK_TOKENS.
+    jobs: list[tuple[str, int, str, list[tuple[int, str]]]] = []
+    # (rel_str, base_line, marked_src, [(corpus_line, symbol_name), ...])
+    for rel_str, start_line, file_lines in py_tasks:
+        source = "".join(file_lines)
+        try:
+            tree = ast.parse(source, filename=rel_str)
+        except SyntaxError:
+            continue
+        marks: list[tuple[int, str, int]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                end = getattr(node, "end_lineno", node.lineno) or node.lineno
+                marks.append((node.lineno, node.name, end))
+        if not marks:
+            continue
+        marks.sort()
+        cur_marks: list[tuple[int, str]] = []
+        cur_parts: list[str] = []
+        cur_len = 0
+        budget = AST_CHUNK_TOKENS * 3.5  # rough chars for python source
+        for lineno, name, end in marks:
+            seg = "".join(file_lines[lineno - 1 : end])
+            marker = f"%%% SYMBOL {name} @corpus_line {start_line + lineno - 1} %%%\n"
+            piece = marker + seg + "\n"
+            if cur_parts and cur_len + len(piece) > budget:
+                jobs.append((rel_str, start_line, "".join(cur_parts), cur_marks))
+                cur_parts, cur_marks, cur_len = [], [], 0
+            cur_parts.append(piece)
+            cur_marks.append((start_line + lineno - 1, name))
+            cur_len += len(piece)
+        if cur_parts:
+            jobs.append((rel_str, start_line, "".join(cur_parts), cur_marks))
+
+    notes: dict[tuple[str, int], str] = {}
+    done = 0
+    t0 = time.time()
+    # Ask the server how many parallel slots (-np) the first fast model has and
+    # match worker count to it: more workers just get 429s, fewer leave slots idle.
+    slots = _server_total_slots(FAST_MODELS[0])
+    workers = min(AST_MAX_WORKERS, slots) if slots else AST_MAX_WORKERS
+    print(
+        f"[ast-enrich] {len(jobs)} jobs | server slots: "
+        f"{'-np ' + str(slots) if slots else 'unknown (props unreachable)'} | "
+        f"workers x{workers}"
+    )
+    # Per-model timing samples: (start_offset, duration) lets us compute the
+    # real in-flight concurrency (server -np utilization) afterwards.
+    timing: dict[str, list[tuple[float, float]]] = {m: [] for m in FAST_MODELS}
+    per_model_notes: dict[str, int] = {m: 0 for m in FAST_MODELS}
+    failovers = 0
+    fail_reasons: dict[str, int] = {}
+    throttle_retries = 0
+
+    def run_job(
+        model: str, job: tuple[str, int, str, list[tuple[int, str]]]
+    ) -> tuple[str, list[tuple[int, str]], float, float]:
+        rel_str, _base_line, marked_src, marks = job
+        t_req = time.time()
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": FAST_SUMMARY_PROMPT},
+                {"role": "user", "content": marked_src},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 512,
+        }
+        req = urllib.request.Request(
+            URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            data = json.loads(resp.read())
+        dur = time.time() - t_req
+        msg = data["choices"][0]["message"]
+        raw = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
+        got: dict[str, str] = {}
+        for ln in raw.splitlines():
+            m = RE_FAST_SYM.match(ln.strip())
+            if m:
+                got[m.group(1)] = m.group(2).strip()
+        out = [(line, got[name]) for line, name in marks if name in got]
+        return model, out, t_req - t0, dur
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(run_job, FAST_MODELS[0], job): job for job in jobs}
+        from concurrent.futures import as_completed as _ac
+
+        for fut in _ac(futs):
+            job = futs[fut]
+            try:
+                model, out, off, dur = fut.result()
+                timing[model].append((off, dur))
+                per_model_notes[model] += len(out)
+                for line, note in out:
+                    notes[(job[0], line)] = note
+            except Exception as err:
+                fail_reasons[str(err)[:120]] = fail_reasons.get(str(err)[:120], 0) + 1
+                if isinstance(err, urllib.error.HTTPError) and err.code == 429:
+                    # Server-side slot limit (-np), not a model problem: retry
+                    # the SAME model with backoff instead of swapping (a swap
+                    # costs several seconds and the other model is no freer).
+                    throttle_retries += 1
+                    retried = False
+                    for backoff in (2.0, 4.0, 8.0):
+                        time.sleep(backoff)
+                        try:
+                            model, out, off, dur = run_job(FAST_MODELS[0], job)
+                            timing[model].append((off, dur))
+                            per_model_notes[model] += len(out)
+                            for line, note in out:
+                                notes[(job[0], line)] = note
+                            retried = True
+                            break
+                        except Exception:
+                            continue
+                    if retried:
+                        done += 1
+                        continue
+                failovers += 1
+                try:
+                    model, out, off, dur = run_job(FAST_MODELS[1], job)
+                    timing[model].append((off, dur))
+                    per_model_notes[model] += len(out)
+                    for line, note in out:
+                        notes[(job[0], line)] = note
+                except Exception as err:
+                    print(
+                        f"WARNING: AST enrich failed for {job[0]}: {err}",
+                        file=sys.stderr,
+                    )
+            done += 1
+            if done % 5 == 0 or done == len(jobs):
+                el = time.time() - t0
+                print(
+                    f"[ast-enrich] {done}/{len(jobs)} chunks | {el:.1f}s | "
+                    f"{done / max(el, 0.1):.1f} req/s | workers x{workers} | "
+                    f"notes: {len(notes)}"
+                )
+
+    # Throughput diagnostics -- these numbers translate directly into -np advice:
+    #   throttle_retries > 0  -> we offered MORE concurrent requests than the
+    #                            server has slots; raise -np (or keep workers).
+    #   idle tail             -> server sat idle while jobs remained, meaning
+    #                            workers < slots; raise workers (AST_MAX_WORKERS).
+    el_total = max(time.time() - t0, 0.1)
+    print(
+        f"[ast-enrich] stats over {el_total:.1f}s | {len(jobs)} jobs | "
+        f"workers x{workers} | throttle-retries (429s): {throttle_retries} | "
+        f"model-failovers: {failovers}"
+    )
+    for reason, count in sorted(fail_reasons.items(), key=lambda kv: -kv[1]):
+        label = "throttled-then-retried" if "429" in reason else "FAILED"
+        print(f"  {label} x{count}: {reason}")
+    for model in FAST_MODELS:
+        samples = timing[model]
+        if not samples:
+            print(f"  {model:14s}: no successful requests")
+            continue
+        durs = [d for _, d in samples]
+        # Sweep the timeline: count overlapping requests over time.
+        events: list[tuple[float, int]] = []
+        for off, dur in samples:
+            events.append((off, 1))
+            events.append((off + dur, -1))
+        events.sort()
+        cur = mx = 0
+        area = 0.0  # integral of in-flight count -> avg concurrency
+        prev_t = events[0][0] if events else 0.0
+        for t, delta in events:
+            area += cur * (t - prev_t)
+            cur += delta
+            mx = max(mx, cur)
+            prev_t = t
+        avg_conc = area / el_total
+        # Idle tail: wall time AFTER the last request started (all workers done
+        # but backoff sleeps may still run) -- high tail + no 429s = underfed.
+        tail = max(0.0, el_total - max(off + d for off, d in samples))
+        print(
+            f"  {model:14s}: {len(samples)} req | notes {per_model_notes[model]} | "
+            f"avg {sum(durs) / len(durs):.2f}s | max in-flight {mx} | "
+            f"avg in-flight {avg_conc:.1f} | idle tail {tail:.1f}s"
+        )
+    # Verdict line: exactly what to change, based on what we just measured.
+    if throttle_retries:
+        verdict = (
+            f"RAISE -np for {FAST_MODELS[0]} (>= {workers} slots) or "
+            f"lower AST_MAX_WORKERS to ~{(slots or workers) // 2}"
+        )
+    elif slots and workers < slots and len(jobs) > workers:
+        verdict = f"server has {slots} slots but only {workers} workers used -> raise AST_MAX_WORKERS"
+    elif slots and workers >= slots:
+        verdict = "workers match -np slots; settings are balanced"
+    else:
+        verdict = "no throttling observed; -np sizing looks fine"
+    print(f"[ast-enrich] verdict: {verdict}")
+    return notes
+
+
 def _index_python_ast(args: tuple[str, int, list[str]]) -> list[str]:
     """Zero-LLM AST extractor for Python files run across 32 Threadripper cores."""
     rel_str, start_line, file_lines = args
@@ -279,13 +620,21 @@ def _analyze_doc_section(sec_lines: list[tuple[int, str]]) -> list[str]:
 
 
 def build_doc_chunks(numbered_lines: list[str], max_chars: int) -> list[str]:
-    chunks, cur, cur_len = [], [], 0
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    hard_cap = int(max_chars * 1.25)
     for line in numbered_lines:
         is_header = bool(re.match(r"^\d+\|\s*(?:%%%?|#)\s+", line))
         if cur and is_header and cur_len + len(line) > max_chars:
             chunks.append("".join(cur))
             cur, cur_len = [], 0
-        elif cur and cur_len + len(line) > max_chars * 1.25:
+        elif cur and cur_len + len(line) > hard_cap:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        # A single line longer than the hard cap still must not be merged with
+        # anything else, otherwise the chunk would overflow the context window.
+        if cur and len(line) > hard_cap:
             chunks.append("".join(cur))
             cur, cur_len = [], 0
         cur.append(line)
@@ -295,25 +644,17 @@ def build_doc_chunks(numbered_lines: list[str], max_chars: int) -> list[str]:
     return chunks
 
 
-def process_doc_chunk(idx: int, total: int, chunk: str) -> tuple[int, list[str]]:
-    out_file = INDEX_DIR / f"chunk_{idx:04d}.txt"
-    if out_file.exists():
-        valid = [
-            ln.strip()
-            for ln in out_file.read_text(encoding="utf-8").splitlines()
-            if LINE_RE.match(ln)
-        ]
-        return idx, valid
-
-    t0 = time.time()
+def _chat(
+    model: str, chunk: str, max_tokens: int, system: str = SYSTEM_PROMPT
+) -> dict[str, Any]:
     payload = {
-        "model": MODEL,
+        "model": model,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system},
             {"role": "user", "content": chunk},
         ],
         "temperature": 0.0,
-        "max_tokens": 4096,
+        "max_tokens": max_tokens,
     }
     req = urllib.request.Request(
         URL,
@@ -321,14 +662,78 @@ def process_doc_chunk(idx: int, total: int, chunk: str) -> tuple[int, list[str]]
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=600) as resp:
-        data = json.loads(resp.read())
+        return json.loads(resp.read())
 
-    raw = data["choices"][0]["message"]["content"]
+
+def process_doc_chunk(
+    idx: int,
+    total: int,
+    chunk: str,
+    *,
+    kind: str = "doc",
+    max_tokens: int = 4096,
+) -> tuple[int, list[str]]:
+    # Single hardcoded model (INDEX_MODEL) for every chunk: batches are small,
+    # so model failover would cost more in swaps than it saves.
+    out_file = INDEX_DIR / f"chunk_{kind}_{idx:04d}.txt"
+    if out_file.exists():
+        text = out_file.read_text(encoding="utf-8")
+        valid = [ln.strip() for ln in text.splitlines() if LINE_RE.match(ln)]
+        # An existing file with zero parsable lines is a failed run (e.g. the
+        # LLM 400'd on context overflow); retry instead of caching the poison.
+        if valid or not text.strip():
+            return idx, valid
+
+    t0 = time.time()
+    cpt = (
+        NOU_CHARS_PER_TOKEN.get(INDEX_MODEL, 3.10)
+        if kind == "doc"
+        else CODE_CHARS_PER_TOKEN.get(INDEX_MODEL, 3.60)
+    )
+    # Reserve room for the system prompt and generation within N_CTX.
+    budget = int((N_CTX - max_tokens - 1200) * cpt)
+    if len(chunk) > budget:
+        chunk = chunk[:budget]
+
+    data: dict[str, Any] | None = None
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            data = _chat(INDEX_MODEL, chunk, max_tokens=max_tokens)
+            break
+        except urllib.error.HTTPError as err:
+            # Context overflow: llama-swap says so explicitly; shrink and retry.
+            body = err.read().decode("utf-8", errors="replace")
+            if err.code == 400 and "context" in body.lower():
+                chunk = chunk[: int(budget * 0.7)]
+                last_err = err
+                print(
+                    f"[{idx}/{total}] 400 context overflow on {INDEX_MODEL}, "
+                    f"shrunk chunk to {len(chunk)} chars, retrying..."
+                )
+                continue
+            raise err from err
+        except (urllib.error.URLError, TimeoutError) as err:
+            last_err = err
+            time.sleep(2.0 * (attempt + 1))
+    if data is None:
+        raise RuntimeError(
+            f"chunk {idx}: {INDEX_MODEL} failed after retries"
+        ) from last_err
+
+    msg = data["choices"][0]["message"]
+    raw = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
     timings = data.get("timings", {})
     valid = [ln.strip() for ln in raw.splitlines() if LINE_RE.match(ln)]
+    if not valid:
+        # Never cache an empty result: master_index would silently lose this span.
+        raise RuntimeError(
+            f"chunk {idx}: {INDEX_MODEL} produced 0 parsable lines "
+            f"(finish={data['choices'][0].get('finish_reason')}, {len(raw)} chars raw)"
+        )
     out_file.write_text("\n".join(valid) + "\n", encoding="utf-8")
     print(
-        f"[{idx}/{total}] {len(valid)} blocks | {time.time() - t0:.1f}s | "
+        f"[{idx}/{total}] {len(valid)} blocks via {INDEX_MODEL} | {time.time() - t0:.1f}s | "
         f"pp: {timings.get('prompt_per_second', 0):.0f} t/s | "
         f"tg: {timings.get('predicted_per_second', 0):.0f} t/s"
     )
@@ -412,8 +817,36 @@ def main() -> None:
     ast_entries = [item for sub in ast_nested for item in sub] + direct_code_entries
     doc_tagged_lines = [ln for sec in doc_nested for ln in sec]
 
+    # Fast-model enrichment: append a short purpose note to each AST symbol so
+    # the later qwen4 grouping stage is not misled by bare function names.
+    # Worker count and server -np slots are resolved inside the helper.
+    print(
+        f"AST enrich: {len(py_tasks)} py files -> fast models "
+        f"({'/'.join(FAST_MODELS)})..."
+    )
+    t_enrich = time.time()
+    ast_notes = _enrich_ast_with_fast_model(py_tasks)
+    enriched = 0
+    if ast_notes:
+        new_entries: list[str] = []
+        for ln in ast_entries:
+            m = LINE_RE.match(ln)
+            if m:
+                # group(5) is "[epoch] kind name... in rel_path"
+                key = (m.group(5).split(" in ")[-1].strip(), int(m.group(1)))
+                note = ast_notes.get(key)
+                if note:
+                    ln = ln.rstrip() + f" -- {note}"
+                    enriched += 1
+            new_entries.append(ln)
+        ast_entries = new_entries
+    print(
+        f"AST enrich done: {enriched}/{len(ast_entries)} symbols annotated "
+        f"in {time.time() - t_enrich:.1f}s"
+    )
+
     # Doc chunks go to the LLM: budget chars via the per-model NOU density
-    doc_cpt = NOU_CHARS_PER_TOKEN.get(MODEL, 2.88)
+    doc_cpt = min(NOU_CHARS_PER_TOKEN.values())  # worst-case density across models
     doc_max_chars = int(MAX_TOKENS_PER_CHUNK * doc_cpt)
     doc_chunks = build_doc_chunks(doc_tagged_lines, doc_max_chars)
 
@@ -431,11 +864,21 @@ def main() -> None:
             for idx, ch in enumerate(doc_chunks, 1)
         ]
         for fut in as_completed(futures):
-            idx, valid = fut.result()
+            try:
+                idx, valid = fut.result()
+            except Exception as err:
+                print(f"WARNING: doc chunk failed: {err}", file=sys.stderr)
+                continue
             results[idx] = valid
 
     doc_entries = [ln for idx in sorted(results) for ln in results[idx]]
-    all_entries = doc_entries + ast_entries
+
+    # Pass 2 (enhancement): code-purpose summaries from the slow, strong model
+    # so a later analysis stage (qwen4 grouping) has semantic anchors per file.
+    code_summary_entries = _run_code_summaries(
+        doc_files, code_files, py_tasks, direct_code_entries
+    )
+    all_entries = doc_entries + ast_entries + code_summary_entries
     all_entries.sort(key=lambda ln: int(LINE_RE.match(ln).group(1)))  # type: ignore[union-attr]
     MASTER_INDEX.write_text("\n".join(all_entries) + "\n", encoding="utf-8")
 
