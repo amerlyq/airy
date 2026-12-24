@@ -1,11 +1,10 @@
 #!/bin/bash
-#%SUMMARY: test switching
+#%SUMMARY: test switching between models
+## PERF
+# • Switching to qwen3.5-9b + generating 219 tokens took 5.43s total (2.88s inference + ~2.55s swap).
+# • Switching back to qwen4-35b-a3b + generating 256 tokens took 8.86s total (4.75s inference + ~4.11s swap).
+
 set -euo pipefail
-
-linkcp -c config.yaml /etc/llama-swap/config.yaml
-# DISABLED: llama-swap watches /etc/llama-swap/config.yaml and reloads automatically within 2 seconds of saving.
-# sudo systemctl restart llama-swap.service
-
 
 req(){ time curl http://127.0.0.1:12434/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -28,17 +27,6 @@ nvidia-smi --query-gpu=memory.used,memory.total --format=csv
 req "qwen4-35b-a3b" 256
 journalctl -u llama-swap -n 10 --no-pager
 
-
-## PERF
-# • Switching to qwen3.5-9b + generating 219 tokens took 5.43s total (2.88s inference + ~2.55s swap).
-# • Switching back to qwen4-35b-a3b + generating 256 tokens took 8.86s total (4.75s inference + ~4.11s swap).
-
-## DEBUG
-# # Option A: Fetch the captured upstream stderr directly from llama-swap's API
-# curl -s "http://127.0.0.1:12434""/logs" | tail -n 40
-# # Option B: Run llama-swap directly in foreground for 5 seconds to print raw stderr
-# sudo systemctl stop llama-swap.service
-# sudo -u nobody /usr/bin/llama-swap -config /etc/llama-swap/config.yaml
 
 ## CFG: Even an idle Xorg+qtile session holds ~300-500 MiB of VRAM due to CUDA (and fragments CUDA allocations)
 # sudo systemctl set-default multi-user.target

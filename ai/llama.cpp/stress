@@ -1,0 +1,448 @@
+#!/usr/bin/python
+## PERF: nvidia-smi --query-gpu=memory.used,memory.free,memory.total --format=csv -l 0.5
+#   * should stay below 11,050 MiB
+#   SEE: The peak memory.used from nvidia-smi and prompt_per_second at ~31.5K tokens
+#     so we know your --moe-cache-mib 2800 setting survives worst-case prefill spikes
+## VIZ: I need 4 specific scenarios timings printed in one table -- with reasoning off/on in same cell e.g (80/67.2), rounded to .1f:
+# 1. small context with types inference and docstring writing.
+# 2. small context with cooked complicated function for heavy refactoring.
+# 3. full context with repetitive info summarization/filtering (e.g. logs) -- generated or taken from journalctl.
+# 4. half-full context with programming file architecture summarization (by path).
+
+import json
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+# Top-level configuration
+# MODEL = "qwen3.5-9b"
+# MODEL = "qwen4-35b-a3b"
+MODEL = "lfm2.5-1.2b"
+BASE_URL = "http://127.0.0.1:12434"
+TARGET_ARCH_PATH = "/d/airy/ranger/plugins"
+
+# Structured logs and source code average ~2.2–2.5 chars/token in Qwen tokenizers
+#   BUT: we have dense journalctl logs
+CHARS_PER_TOKEN = 1.85
+
+# Calculated density for .nou
+NOU_CHARS_PER_TOKEN: dict[str, float] = {
+    "qwen4-35b-a3b": 3.21,  # (248K vocab)
+    "qwen3.5-9b": 3.10,
+    "lfm2.5-1.2b": 2.88,  # (65K vocab)
+}
+
+# Measured chars/token from actual llama-server prompt_n telemetry
+LOGS_CHARS_PER_TOKEN: dict[str, float] = {
+    "qwen4-35b-a3b": 1.79,
+    "qwen3.5-9b": 1.85,
+    "lfm2.5-1.2b": 2.29,
+}
+
+CODE_CHARS_PER_TOKEN: dict[str, float] = {
+    "qwen4-35b-a3b": 3.74,
+    "qwen3.5-9b": 3.60,
+    "lfm2.5-1.2b": 3.34,
+}
+
+# Omit reasoning_effort for "on" so the backend uses its default reasoning behavior
+# Cap max_tokens per mode so reasoning doesn't generate 15k+ thinking tokens
+REASONING_MODES: dict[str, tuple[dict[str, Any], int]] = {
+    "off": ({"reasoning_effort": "none"}, 300),
+    "on": ({}, 900),
+}
+
+
+CONTEXT_WAIT_SECONDS = 15.0  # total wait budget for the model to come up
+CONTEXT_POLL_INTERVAL = 0.75  # delay between probes
+CONTEXT_PROBE_TIMEOUT = 2.0  # per-request socket timeout
+
+
+def _probe_context_size(base_url: str, model: str, timeout: float) -> int | None:
+    """Single probe of /v1/models and /props; returns n_ctx or None."""
+    try:
+        with urllib.request.urlopen(f"{base_url}/v1/models", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        items = data.get("data", [])
+        for item in items:
+            if item.get("id") == model or len(items) == 1:
+                if (
+                    isinstance(item.get("context_length"), int)
+                    and item["context_length"] > 0
+                ):
+                    return item["context_length"]
+                meta = item.get("meta", {})
+                if isinstance(meta.get("n_ctx"), int) and meta["n_ctx"] > 0:
+                    return meta["n_ctx"]
+    except Exception:
+        pass
+
+    # llama.cpp native /props endpoint
+    try:
+        with urllib.request.urlopen(f"{base_url}/props", timeout=timeout) as resp:
+            props = json.loads(resp.read().decode("utf-8"))
+        n_ctx = props.get("default_generation_settings", {}).get("n_ctx")
+        if isinstance(n_ctx, int) and n_ctx > 0:
+            return n_ctx
+    except Exception:
+        pass
+
+    return None
+
+
+def detect_context_size(base_url: str, model: str) -> int:
+    """Blocks until the server reports its active n_ctx, retrying for < CONTEXT_WAIT_SECONDS."""
+    deadline = time.monotonic() + CONTEXT_WAIT_SECONDS
+    attempts = 0
+
+    while True:
+        attempts += 1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"model at {base_url} not ready after {CONTEXT_WAIT_SECONDS:.0f}s "
+                f"({attempts} probes) -- server down or still loading"
+            )
+
+        n_ctx = _probe_context_size(
+            base_url, model, timeout=min(CONTEXT_PROBE_TIMEOUT, remaining)
+        )
+        if n_ctx is not None:
+            print(
+                f"    model ready: n_ctx={n_ctx} after {attempts} probe(s) "
+                f"({CONTEXT_WAIT_SECONDS - remaining:.1f}s)",
+                flush=True,
+            )
+            return n_ctx
+
+        sleep_for = min(CONTEXT_POLL_INTERVAL, deadline - time.monotonic())
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+
+def get_logs_payload(target_tokens: int, cpt: float) -> str:
+    """Fetches journalctl logs if available, otherwise generates realistic repetitive system logs."""
+    target_chars = int(target_tokens * cpt)
+    try:
+        res = subprocess.run(
+            ["journalctl", "-n", "5000", "--no-pager", "-o", "short-iso"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        if len(res.stdout) > 1000:
+            lines = res.stdout.splitlines(keepends=True)
+            out: list[str] = []
+            total = 0
+            while total < target_chars:
+                for line in lines:
+                    out.append(line)
+                    total += len(line)
+                    if total >= target_chars:
+                        break
+            return "".join(out)[:target_chars]
+    except (FileNotFoundError, subprocess.SubprocessError):
+        pass
+
+    base_lines = [
+        "2026-12-24T02:14:01+0200 host systemd[1]: Started Session 4821 of User worker.\n",
+        "2026-12-24T02:14:02+0200 host kernel: [148291.104] eth0: Link is Up - 1Gbps/Full - flow control rx/tx\n",
+        '2026-12-24T02:14:03+0200 host dockerd[1104]: time="2026-12-24T02:14:03+02:00" level=info msg="healthcheck passed" container=api-gateway\n',
+        "2026-12-24T02:14:05+0200 host sshd[8821]: Failed password for invalid user admin from 192.168.1.44 port 51922 ssh2\n",
+        "2026-12-24T02:14:07+0200 host postgres[2210]: LOG:  checkpoint complete: wrote 412 buffers (2.5%); 0 WAL file(s) added, 1 removed\n",
+    ]
+    block = "".join(base_lines)
+    repeats = (target_chars // len(block)) + 1
+    return (block * repeats)[:target_chars]
+
+
+def get_architecture_payload(path_str: str, target_tokens: int, cpt: float) -> str:
+    """Reads source files from path up to target_tokens, falling back to synthetic multi-file codebase."""
+    target_chars = int(target_tokens * cpt)
+    root = Path(path_str)
+    chunks: list[str] = []
+    total_chars = 0
+
+    if root.exists():
+        files = [root] if root.is_file() else sorted(root.rglob("*.py"))
+        for file_path in files:
+            try:
+                content = file_path.read_text(encoding="utf-8", errors="ignore")
+                entry = f"\n--- FILE: {file_path} ---\n{content}\n"
+                chunks.append(entry)
+                total_chars += len(entry)
+                if total_chars >= target_chars:
+                    break
+            except OSError:
+                continue
+
+    if not chunks:
+        sample_module = (
+            "from dataclasses import dataclass\n"
+            "from typing import Protocol\n\n"
+            "@dataclass(slots=True)\n"
+            "class Event:\n"
+            "    topic: str\n"
+            "    payload: dict[str, object]\n\n"
+            "class Handler(Protocol):\n"
+            "    def handle(self, event: Event) -> None: ...\n\n"
+            "class EventBus:\n"
+            "    def __init__(self) -> None:\n"
+            "        self._subs: dict[str, list[Handler]] = {}\n"
+            "    def publish(self, event: Event) -> None:\n"
+            "        for h in self._subs.get(event.topic, []):\n"
+            "            h.handle(event)\n"
+        )
+        idx = 0
+        while total_chars < target_chars:
+            entry = f"\n--- FILE: src/services/module_{idx}.py ---\n{sample_module}\n"
+            chunks.append(entry)
+            total_chars += len(entry)
+            idx += 1
+
+    return "".join(chunks)[:target_chars]
+
+
+def build_scenarios(
+    context_size: int, arch_path: str, model: str
+) -> list[tuple[str, str]]:
+    prompt_1 = (
+        "Infer full Python 3.14 type annotations and write comprehensive Google-style docstrings "
+        "for the following functions:\n```python\n"
+        "def merge_intervals(intervals, key_fn=None):\n"
+        "    if not intervals:\n"
+        "        return []\n"
+        "    items = sorted(intervals, key=key_fn) if key_fn else sorted(intervals)\n"
+        "    merged = [list(items[0])]\n"
+        "    for current in items[1:]:\n"
+        "        prev = merged[-1]\n"
+        "        if current[0] <= prev[1]:\n"
+        "            prev[1] = max(prev[1], current[1])\n"
+        "        else:\n"
+        "            merged.append(list(current))\n"
+        "    return [tuple(x) for x in merged]\n```"
+    )
+
+    prompt_2 = (
+        "Heavily refactor this deeply nested legacy Python function into clean, modular, "
+        "idiomatic Python 3.14 using dataclasses, pattern matching, and early returns while "
+        "preserving all edge-case behavior:\n```python\n"
+        "def proc_ord(d, u, cfg, flg=0, cache={}):\n"
+        "    r = []\n"
+        "    if d is not None and len(d) > 0:\n"
+        "        for i in range(len(d)):\n"
+        "            x = d[i]\n"
+        "            if 'st' in x and x['st'] != 'DEL':\n"
+        "                if u and 'tier' in u:\n"
+        "                    if u['tier'] == 'GOLD' or (u['tier'] == 'SILVER' and flg & 1):\n"
+        "                        k = str(x.get('id')) + '_' + u['tier']\n"
+        "                        if k in cache:\n"
+        "                            r.append(cache[k])\n"
+        "                        else:\n"
+        "                            p = x.get('pr', 0) * x.get('qt', 1)\n"
+        "                            if cfg and 'disc' in cfg:\n"
+        "                                if p > cfg.get('min_p', 100):\n"
+        "                                    p = p - (p * cfg['disc'])\n"
+        "                            if x.get('tax_ex') != True:\n"
+        "                                p = p * (1 + cfg.get('tax', 0.2))\n"
+        "                            res = {'id': x.get('id'), 'net': round(p, 2), 'vip': True}\n"
+        "                            cache[k] = res\n"
+        "                            r.append(res)\n"
+        "                    else:\n"
+        "                        if x.get('pr', 0) > 0:\n"
+        "                            r.append({'id': x.get('id'), 'net': round(x['pr'] * x.get('qt', 1), 2), 'vip': False})\n"
+        "    return r\n```"
+    )
+
+    # Reserve ~1,500 tokens for max_tokens (900) + chat template overhead
+    safe_budget = max(2048, context_size - 1500)
+    full_tokens = int(safe_budget * 0.92)
+    logs_cpt = LOGS_CHARS_PER_TOKEN.get(model, 1.85)
+    logs_text = get_logs_payload(full_tokens, logs_cpt)
+    prompt_3 = (
+        f"{logs_text}\n\n"
+        "Filter and summarize all anomalous events, failed authentications, and errors from the logs above."
+    )
+
+    half_tokens = int(safe_budget * 0.48)
+    # Auto-select NOU density if arch_path points to .nou notes, otherwise CODE density
+    is_nou = arch_path.endswith(".nou") or "doc" in arch_path.lower()
+    arch_cpt = (NOU_CHARS_PER_TOKEN if is_nou else CODE_CHARS_PER_TOKEN).get(model, 3.4)
+    arch_text = get_architecture_payload(arch_path, half_tokens, arch_cpt)
+    prompt_4 = (
+        f"{arch_text}\n\n"
+        "Summarize the software architecture, module responsibilities, and data flow across these files."
+    )
+
+    return [
+        ("1. Types & Docs", prompt_1),
+        ("2. Heavy Refactor", prompt_2),
+        ("3. Full Logs", prompt_3),
+        ("4. Half Arch", prompt_4),
+    ]
+
+
+def query_model(
+    model: str, prompt: str, max_tokens: int, extra_params: dict[str, Any], url: str
+) -> dict[str, Any]:
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        **extra_params,
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fmt_pair(off_val: Any, on_val: Any) -> str:
+    def _fmt(v: Any) -> str:
+        if isinstance(v, bool):
+            return str(v)
+        if isinstance(v, (int, float)):
+            return f"{v:.1f}"
+        return "-"
+
+    return f"{_fmt(off_val)}/{_fmt(on_val)}"
+
+
+def run_benchmarks(
+    model: str = MODEL,
+    base_url: str = BASE_URL,
+    arch_path: str = TARGET_ARCH_PATH,
+) -> None:
+    chat_url = f"{base_url}/v1/chat/completions"
+    print(
+        f"Waiting for model at {base_url} (max {CONTEXT_WAIT_SECONDS:.0f}s)...",
+        flush=True,
+    )
+    try:
+        context_size = detect_context_size(base_url, model)
+    except RuntimeError as exc:
+        print(f"[!] ABORT: {exc}", flush=True)
+        return
+    print(f"Target Model: {model} | Active Context Size: {context_size}", flush=True)
+
+    scenarios = build_scenarios(context_size, arch_path, model)
+    # all_data[scenario_name][mode_name] = timings_dict
+    all_data: dict[str, dict[str, dict[str, Any]]] = {}
+    discovered_draft_keys: list[str] = []
+
+    for name, prompt in scenarios:
+        all_data[name] = {}
+        for mode_name, (extra, token_cap) in REASONING_MODES.items():
+            print(
+                f"\n>>> Running {name} [reasoning={mode_name}, max_tokens={token_cap}]...",
+                flush=True,
+            )
+            tagged_prompt = f"<!-- run:{name}:{mode_name} -->\n{prompt}"
+            try:
+                data = query_model(model, tagged_prompt, token_cap, extra, chat_url)
+                timings = data.get("timings", {})
+                usage = data.get("usage", {})
+                if "prompt_n" not in timings and "prompt_tokens" in usage:
+                    timings["prompt_n"] = usage["prompt_tokens"]
+                if "predicted_n" not in timings and "completion_tokens" in usage:
+                    timings["predicted_n"] = usage["completion_tokens"]
+
+                all_data[name][mode_name] = timings
+                print(json.dumps(timings, indent=2), flush=True)
+
+                # Track any MTP / speculative decoding keys present in timings
+                for k in timings:
+                    if (
+                        "draft" in k or "mtp" in k or "accept" in k
+                    ) and k not in discovered_draft_keys:
+                        discovered_draft_keys.append(k)
+
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace").strip()
+                try:
+                    err_json = json.loads(err_body).get("error", {})
+                except json.JSONDecodeError:
+                    err_json = {}
+
+                if err_json.get("type") == "exceed_context_size_error":
+                    actual_tok = err_json["n_prompt_tokens"]
+                    max_ctx = err_json["n_ctx"]
+                    safe_target = max_ctx - token_cap - 512
+                    ratio = safe_target / actual_tok
+                    trimmed_prompt = tagged_prompt[: int(len(tagged_prompt) * ratio)]
+                    print(
+                        f"overflow ({actual_tok} > {max_ctx}), retrying trimmed...",
+                        end=" ",
+                        flush=True,
+                    )
+                    data = query_model(
+                        model, trimmed_prompt, token_cap, extra, chat_url
+                    )
+                    timings = data.get("timings", {})
+                    all_data[name][mode_name] = timings
+                    print(json.dumps(timings, indent=2), flush=True)
+                else:
+                    print(f"[!] FAILED (HTTP {exc.code}): {err_body}", flush=True)
+                    all_data[name][mode_name] = {}
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+                print(f"[!] FAILED ({exc}):", flush=True)
+                all_data[name][mode_name] = {}
+
+    # Core metrics + any auto-discovered draft/MTP metrics
+    base_metrics: list[tuple[str, str]] = [
+        ("prompt_n", "Prompt Tok"),
+        ("predicted_n", "Pred Tok"),
+        ("prompt_per_second", "Prompt t/s"),
+        ("predicted_per_second", "Gen t/s"),
+        ("prompt_ms", "Prompt ms"),
+        ("predicted_ms", "Gen ms"),
+        ("cache_n", "Cache Tok"),
+    ]
+    for dk in discovered_draft_keys:
+        if all(dk != m[0] for m in base_metrics):
+            base_metrics.append((dk, dk))
+
+    # Build flipped table: Metrics as rows, Scenarios as columns
+    scenario_names = [s[0] for s in scenarios]
+    headers = ["Metric (off/on)", *scenario_names]
+    rows: list[list[str]] = []
+
+    for key, label in base_metrics:
+        row = [label]
+        for s_name in scenario_names:
+            off_val = all_data.get(s_name, {}).get("off", {}).get(key)
+            on_val = all_data.get(s_name, {}).get("on", {}).get(key)
+            row.append(fmt_pair(off_val, on_val))
+        rows.append(row)
+
+    col_widths = [
+        max(len(headers[i]), *(len(row[i]) for row in rows))
+        for i in range(len(headers))
+    ]
+
+    def format_row(items: list[str]) -> str:
+        cells = [
+            f" {items[0]:<{col_widths[0]}} ",
+            *(f" {items[i]:>{col_widths[i]}} " for i in range(1, len(items))),
+        ]
+        return "|" + "|".join(cells) + "|"
+
+    divider = "|" + "|".join("-" * (w + 2) for w in col_widths) + "|"
+    print(
+        f"\nModel: {model} | Context Size: {context_size} | Cell Format: thinking off/on"
+    )
+    print(format_row(headers))
+    print(divider)
+    for row in rows:
+        print(format_row(row))
+
+
+if __name__ == "__main__":
+    run_benchmarks()

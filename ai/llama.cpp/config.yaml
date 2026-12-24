@@ -1,10 +1,18 @@
-# linkcp -c config.yaml /etc/llama-swap/config.yaml
+#%USE: $ linkcp -c config.yaml /etc/llama-swap/config.yaml
+# DISABLED: $ sudo systemctl restart llama-swap.service
+#   <<WHY: llama-swap watches /etc/llama-swap/config.yaml and reloads automatically within 2 seconds of saving.
+## DEBUG: Fetch the captured upstream stderr directly from llama-swap's API
+#  $ curl -s "http://127.0.0.1:12434""/logs" | tail -n 40
+# # Option B: Run llama-swap directly in foreground for 5 seconds to print raw stderr
+# sudo systemctl stop llama-swap.service
+# sudo -u nobody /usr/bin/llama-swap -config /etc/llama-swap/config.yaml
 healthCheckTimeout: 120
 
 hooks:
   on_startup:
     preload:
       - "qwen4-35b-a3b"
+      # - "lfm2.5-1.2b"
 
 
 ## WARN: full context significantly drops speed
@@ -26,7 +34,26 @@ hooks:
 # -c 65536 -- 2400  | 10,608 MiB (220 MiB free) | 65,439 tokens
 # FIXED: "cmd: >" doesn't support comments
 macros:
-  qwen4_ctx: "-c 65536 --moe-cache-mib 2200"
+  ## BET:(48K): ~74-83 tok/s, VRAM=<158MiB
+  # qwen4_ctx: "-c 49152 --spec-type draft-mtp --spec-draft-n-max 2 --moe-cache-mib 1500 -ncmoe 30"
+  ## OR: (+6tok/s for refactoring) -- but only with thinking=ON (and slower=-6tok/s with thinking=off)
+  # qwen4_ctx: "-c 49152 --spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --moe-cache-mib 1500"
+  ## OR:(32K): (+6tok/s), VRAM=<186MiB
+  # qwen4_ctx: "-c 32768 --spec-type draft-mtp --spec-draft-n-max 2 --moe-cache-mib 1800"
+  ## OR:(64K): ~59-67 tok/s, VRAM=<180MiB
+  # qwen4_ctx: "-c 65536 --moe-cache-mib 2500"
+  ## PERF:(96K): ~71-93 tok/s, VRAM=<178MiB
+  # qwen4_ctx: "-c 98304 --spec-type draft-mtp --spec-draft-n-max 2 --moe-cache-mib 2600 -ncmoe 35"
+  qwen4_ctx: "-c 98304 --spec-type draft-mtp --spec-draft-n-max 2 --moe-cache-mib 3000 -ncmoe 36"
+  ## OR:(132K): ~54-63 tok/s, VRAM=<230MiB
+  # qwen4_ctx: "-c 131072 --moe-cache-mib 1500"
+  ## OR:(196K): ~52-61 tok/s, VRAM=<118MiB
+  # qwen4_ctx: "-c 196608 --moe-cache-mib 1400"
+  ## BET:(132K): ~72-83 tok/s, VRAM=<180MiB
+  # qwen4_ctx: "-c 131072 --spec-type draft-mtp --spec-draft-n-max 2 --moe-cache-mib 1600 -ncmoe 32 -ub 1024"
+  ## FAIL:(max=256K): ~66-74 tok/s, VRAM=<92MiB  #
+  #   <<FAIL: timed out on full context
+  # qwen4_ctx: "-c 262144 --spec-type draft-mtp --spec-draft-n-max 2 --moe-cache-mib 1000 -ncmoe 36 -ub 1024"
 
 
 models:
@@ -42,9 +69,8 @@ models:
       --port ${PORT}
       --cors-origins localhost
       -ngl all
-      -ncmoe 30
       ${qwen4_ctx}
-      --moe-cache-cpu-share 0.5
+      --moe-cache-cpu-share 0.9
       --lazy-mode on
       -ot per_layer_token_embd=CPU
       -np 1
@@ -80,3 +106,82 @@ models:
       --top-k 20
       --min-p 0.0
       --repeat-penalty 1.0
+
+  # "qwen3.5-2b":
+  #   cmd: >
+  #     /usr/bin/llama-server
+  #     -m /var/lib/llama-models/qwen3.5-2b/Qwen3.5-2B-UD-Q4_K_XL.gguf
+  #     --port ${PORT}
+  #     --cors-origins localhost
+  #     -ngl all
+  #     -np 1
+  #     -c 65536
+  #     -b 4096 -ub 2048
+  #     -ctk q8_0 -ctv q8_0
+  #     --flash-attn on
+  #     --jinja
+  #     --reasoning off
+  #     --temp 0.0
+  #     --top-k 20
+  #     --repeat-penalty 1.0
+
+  # "lfm2.5-2.6b":
+  #   cmd: >
+  #     /usr/bin/llama-server
+  #     -m /var/lib/llama-models/lfm2.5-2.6b/LFM2.5-2.6B-Instruct-Q4_K_M.gguf
+  #     --port ${PORT}
+  #     --cors-origins localhost
+  #     -ngl all
+  #     -np 1
+  #     -c 65536
+  #     -b 4096 -ub 2048
+  #     -ctk q8_0 -ctv q8_0
+  #     --flash-attn on
+  #     --jinja
+  #     --temp 0.0
+  #     --top-k 20
+  #     --repeat-penalty 1.0
+
+
+  # -np 8 -c 262144
+  # -np 6 -c 393216
+  # -np 12 -c 393216
+  "lfm2.5-1.2b":
+    cmd: >
+      /usr/bin/llama-server
+      -m /var/lib/llama-models/lfm2.5-1.2b/LFM2.5-1.2B-Instruct-Q4_K_M.gguf
+      --port ${PORT}
+      --cors-origins localhost
+      -ngl all
+      -np 8 -c 262144
+      -b 4096 -ub 4096
+      -ctk q8_0 -ctv q8_0
+      --flash-attn on
+      --jinja
+      --spec-type ngram-mod
+      --spec-draft-n-max 6
+      --reasoning off
+      --temp 0.0
+      --top-k 20
+      --min-p 0.0
+      --repeat-penalty 1.0
+
+  # "gemma-4-e4b":
+  #   cmd: >
+  #     /usr/bin/llama-server
+  #     -m /var/lib/llama-models/gemma-4-e4b/gemma-4-E4B-it-UD-Q4_K_XL.gguf
+  #     --port ${PORT}
+  #     --cors-origins localhost
+  #     -ngl all
+  #     -np 1
+  #     -c 65536
+  #     -b 4096 -ub 2048
+  #     -ctk q8_0 -ctv q8_0
+  #     --flash-attn on
+  #     --jinja
+  #     --reasoning off
+  #     --temp 0.1
+  #     --top-p 0.95
+  #     --top-k 64
+  #     --min-p 0.0
+  #     --repeat-penalty 1.0
