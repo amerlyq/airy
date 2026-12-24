@@ -1,0 +1,681 @@
+#!/usr/bin/env python3
+import ast
+import json
+import os
+import pathlib
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import (ProcessPoolExecutor, ThreadPoolExecutor,
+                                as_completed)
+from typing import Any
+
+REPO_ROOT = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
+MERGED_CORPUS = pathlib.Path("merged_corpus.txt")
+INDEX_DIR = pathlib.Path("notes_index_chunks")
+MASTER_INDEX = pathlib.Path("master_index.txt")
+
+URL = "http://127.0.0.1:12434" + "/v1/chat/completions"
+
+# Switchable doc-indexing strategy:
+#   "classify_summary" -> Python owns START..END & signals; fast model outputs `<domain>: <summary>` (8 workers)
+#   "classify_only"    -> Python owns START..END, signals & heading; fast model outputs digit `1-9` (8 workers)
+#   "full_format"      -> Strong model (`INDEX_MODEL`) generates full `START..END | domain | signals | summary` blocks
+DOC_INDEX_MODE = "classify_summary"
+
+INDEX_MODEL = "qwen3.5-9b"
+FAST_MODELS = ["lfm2.5-1.2b", "qwen3.5-2b"]
+AST_CHUNK_TOKENS = 3_000
+AST_MAX_WORKERS = 16
+MAX_WORKERS = 8  # Matches "-np 8 -c 262144" (32K per worker)
+N_CTX = 32_768
+MAX_TOKENS_PER_CHUNK = 16_000
+MAX_SECTION_CHARS = (
+    18_000  # Sub-splits giant unheaded doc blocks (~6K tokens) for classify modes
+)
+CPU_CORES = min(32, os.cpu_count() or 16)
+
+NOU_CHARS_PER_TOKEN: dict[str, float] = {
+    "qwen4-35b-a3b": 3.21,
+    "qwen3.5-9b": 3.10,
+    "lfm2.5-1.2b": 2.88,
+}
+
+CODE_CHARS_PER_TOKEN: dict[str, float] = {
+    "qwen4-35b-a3b": 3.74,
+    "qwen3.5-9b": 3.60,
+    "lfm2.5-1.2b": 3.34,
+}
+
+EPOCH_ORDER = [
+    "6ao",
+    "6aq",
+    "a1p",
+    "a1r",
+    "a8f",
+    "bc5",
+    "c76",
+    "e31",
+    "e59",
+    "eai",
+    "f3j",
+    "g4e",
+    "current",
+]
+
+SKIP_DIR_PARTS = {
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "LICENSES",
+    "demo",
+    "t",
+    "tests",
+    "prompts",
+}
+SKIP_SUFFIXES = {".egg-info"}
+
+DOC_EXTS = {".nou", ".md", ".rst", ".gv", ".dot", ".lisp", ".asd"}
+CODE_EXTS = {".py", ".c", ".h", ".cpp", ".qml"}
+
+DOMAIN_CHOICES: dict[str, str] = {
+    "1": "core-contracts",
+    "2": "bus-relay-rpc",
+    "3": "arena-persist",
+    "4": "projection-nou",
+    "5": "runtime-kernel",
+    "6": "systems-providers",
+    "7": "tui-ui-render",
+    "8": "trace-logging",
+    "9": "workflows-dev",
+}
+VALID_DOMAINS = set(DOMAIN_CHOICES.values())
+
+CLASSIFY_SUMMARY_PROMPT = """Classify this `miur` note section into ONE canonical domain tag and write a concise <=10-word summary.
+Reply with ONLY one line in the exact format:
+<domain-tag>: <summary>
+
+Valid <domain-tag> values:
+- core-contracts (entities, traits, loci, actions, forms, errors)
+- bus-relay-rpc (bus, hub, mesh, channel, protocol, transport, zmq, queues, transit, uid)
+- arena-persist (arena, slabs, strings, symbols, lmdb, sqlite, persistence, cache)
+- projection-nou (piece-table, nou parser, python/text projections, spans, edits)
+- runtime-kernel (kernel, bootstrap, session, history, journal, routes, replay, scheduler, hotreload)
+- systems-providers (localfs, elf, proc, pythonrt, pkg, unicode, web, annotation, overlay)
+- tui-ui-render (tui, curses, panels, vlst, navi, keymap, whichkey, layout, qt6, sdl3, displaylist)
+- trace-logging (trace, hotpath, coldarena, segmentlog, lograce, kpi, introspection)
+- workflows-dev (workflows, CLI, packaging, build, iomgr, dev tools, general notes)"""
+
+CLASSIFY_ONLY_PROMPT = """Classify this `miur` note section into ONE category number (reply with ONLY the single digit 1-9):
+1: core-contracts (entities, traits, loci, actions, forms, errors)
+2: bus-relay-rpc (bus, hub, mesh, channel, protocol, transport, zmq, queues, transit, uid)
+3: arena-persist (arena, slabs, strings, symbols, lmdb, sqlite, persistence, cache)
+4: projection-nou (piece-table, nou parser, python/text projections, spans, edits)
+5: runtime-kernel (kernel, bootstrap, session, history, journal, routes, replay, scheduler, hotreload)
+6: systems-providers (localfs, elf, proc, pythonrt, pkg, unicode, web, annotation, overlay)
+7: tui-ui-render (tui, curses, panels, vlst, navi, keymap, whichkey, layout, qt6, sdl3, displaylist)
+8: trace-logging (trace, hotpath, coldarena, segmentlog, lograce, kpi, introspection)
+9: workflows-dev (workflows, CLI, packaging, build, iomgr, dev tools, general notes)"""
+
+SYSTEM_PROMPT = """You are a fast architecture note indexer for the `miur` file/graph/projection navigator project.
+Input lines are formatted as `LINE_NUM| text` (file/section headers include `[EPOCH: ... | PATH: ... | TAGS: ...]`).
+Output ONE line per contiguous topical block using this exact pipe-delimited format (skip empty/noise lines):
+START..END | domain-tag | signals | short topic summary (max 10 words)
+
+Canonical domain tags (prefer these exact kebab-case names):
+- `core-contracts`, `bus-relay-rpc`, `arena-persist`, `projection-nou`, `runtime-kernel`, `systems-providers`, `tui-ui-render`, `trace-logging`, `workflows-dev`
+
+Rules:
+- `signals`: comma-separated subset of [invariant, tradeoff, option, question, diagram] (use `none` if none).
+- Trust `[TAGS: ...]` hints on section headers when assigning `signals`.
+- START and END are the FIRST and LAST input line numbers of the block, written as digits.
+- Output ONLY index lines, no prose, no markdown fences."""
+
+FAST_SUMMARY_PROMPT = """You annotate source code symbols for a code index.
+The user message contains a Python file with `%%% SYMBOL ... %%%` markers before
+interesting definitions. For EACH marker, reply with one line:
+SYMBOL <name> | <purpose: what it actually does, max 8 words>
+Judge behavior from the code, not just the name. Output ONLY those lines,
+no prose, no markdown fences."""
+
+RE_INVARIANT = re.compile(r"(?:>>>|!!!?|==|=>)")
+RE_QUESTION = re.compile(r"(?:\?\?\?_|\bTHINK:|\?\s)")
+RE_OPTION = re.compile(r"\b(?:MAYBE|ALT|BETTER|VIZ|SEP):")
+RE_CARDINALITY = re.compile(r"(?:::|->)")
+RE_DEAD_LINE = re.compile(r"^\s*[-=~_*#]{4,}\s*$")
+LINE_RE = re.compile(
+    r"^\s*(\d+)\s*\.\.\s*(\d+)\s*\|\s*([a-zA-Z0-9_-]+)\s*\|\s*([^|]*)\|\s*(.+)$"
+)
+RE_FAST_SYM = re.compile(r"^SYMBOL\s+(\S+)\s*\|\s*(.+)$")
+RE_CLASSIFY_LINE = re.compile(r"^\s*([a-z0-9_-]+)\s*:\s*(.+)$", re.IGNORECASE)
+
+
+def detect_epoch(rel_path: str) -> tuple[int, str]:
+    m = re.search(r"(?:^|/)([0-9a-z]{3})_", rel_path)
+    code = m.group(1) if m else "current"
+    if code in EPOCH_ORDER:
+        return EPOCH_ORDER.index(code) + 1, code
+    return len(EPOCH_ORDER), code
+
+
+def infer_domain_from_path(rel_path: str) -> str:
+    p = rel_path.lower()
+    if any(k in p for k in ("arena", "persist", "miurcache", "graphcore")):
+        return "arena-persist"
+    if any(k in p for k in ("projection", "piece_table", "nou_")):
+        return "projection-nou"
+    if any(
+        k in p
+        for k in (
+            "relay",
+            "bus",
+            "zmq",
+            "proto",
+            "rpc",
+            "connector",
+            "uidrv",
+            "topocomm",
+        )
+    ):
+        return "bus-relay-rpc"
+    if any(
+        k in p
+        for k in (
+            "kernel",
+            "runtime",
+            "session",
+            "history",
+            "journal",
+            "cmptmgr",
+            "hotreload",
+        )
+    ):
+        return "runtime-kernel"
+    if any(
+        k in p for k in ("systems/", "miursys", "localfs", "elf", "pythonrt", "proc")
+    ):
+        return "systems-providers"
+    if any(
+        k in p
+        for k in (
+            "tui",
+            "ui/",
+            "uiapps",
+            "uicommon",
+            "view",
+            "miurtui",
+            "miurview",
+            "render",
+            "cursor",
+            "widget",
+        )
+    ):
+        return "tui-ui-render"
+    if any(k in p for k in ("trace", "lograce", "logger", "introspection")):
+        return "trace-logging"
+    if any(
+        k in p
+        for k in ("entity", "form", "command", "ops", "core", "miurcore", "model")
+    ):
+        return "core-contracts"
+    return "workflows-dev"
+
+
+def should_skip(rel_parts: tuple[str, ...], rel_str: str) -> bool:
+    if any(
+        part in SKIP_DIR_PARTS or any(part.endswith(s) for s in SKIP_SUFFIXES)
+        for part in rel_parts
+    ):
+        return True
+    if "g4e_miur_gen/src/legacy" in rel_str:
+        return True
+    if any(part in {"_unused", "_obsolete"} for part in rel_parts):
+        return True
+    return False
+
+
+def collect_repo_files(
+    root: pathlib.Path,
+) -> tuple[list[pathlib.Path], list[pathlib.Path]]:
+    doc_files: list[pathlib.Path] = []
+    code_files: list[pathlib.Path] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root)
+        rel_str = rel.as_posix()
+        if should_skip(rel.parts, rel_str):
+            continue
+        ext = p.suffix.lower()
+        if ext in DOC_EXTS or p.name == "RENAME":
+            doc_files.append(p)
+        elif ext in CODE_EXTS:
+            code_files.append(p)
+    doc_files.sort(
+        key=lambda p: (detect_epoch(p.relative_to(root).as_posix())[0], p.as_posix())
+    )
+    code_files.sort(
+        key=lambda p: (detect_epoch(p.relative_to(root).as_posix())[0], p.as_posix())
+    )
+    return doc_files, code_files
+
+
+def _server_total_slots(model: str) -> int | None:
+    try:
+        req = urllib.request.Request(
+            f"{URL.rsplit('/v1/', 1)[0]}/props?model={urllib.parse.quote(model)}"
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            props = json.loads(resp.read())
+        slots = int(props.get("total_slots", 0))
+        return slots if slots > 0 else None
+    except Exception:
+        return None
+
+
+def _chat(model: str, chunk: str, max_tokens: int, system: str) -> dict[str, Any]:
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": chunk},
+        ],
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+    }
+    req = urllib.request.Request(
+        URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        return json.loads(resp.read())
+
+
+def _chat_with_failover(
+    models: list[str], prompt: str, max_tokens: int, system: str
+) -> tuple[str, dict[str, Any]]:
+    last_err: Exception | None = None
+    for model in models:
+        for attempt in range(3):
+            try:
+                return model, _chat(model, prompt, max_tokens=max_tokens, system=system)
+            except urllib.error.HTTPError as err:
+                last_err = err
+                if err.code == 429:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                break
+            except (urllib.error.URLError, TimeoutError) as err:
+                last_err = err
+                time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"All models failed ({models})") from last_err
+
+
+def _iter_ast_symbols(tree: ast.AST) -> list[tuple[int, str, int, str]]:
+    """Consistent symbol list (top-level + class methods) shared between AST index and enricher."""
+    out: list[tuple[int, str, int, str]] = []
+    for node in getattr(tree, "body", []):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            end = getattr(node, "end_lineno", node.lineno) or node.lineno
+            out.append((node.lineno, node.name, end, f"fn {node.name}"))
+        elif isinstance(node, ast.ClassDef):
+            end = getattr(node, "end_lineno", node.lineno) or node.lineno
+            bases = (
+                f"({', '.join(ast.unparse(b) for b in node.bases[:3])})"
+                if node.bases
+                else ""
+            )
+            out.append((node.lineno, node.name, end, f"class {node.name}{bases}"))
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    sub_end = getattr(sub, "end_lineno", sub.lineno) or sub.lineno
+                    qname = f"{node.name}.{sub.name}"
+                    out.append((sub.lineno, qname, sub_end, f"method {qname}"))
+    return out
+
+
+def _index_python_ast(args: tuple[str, int, list[str]]) -> list[str]:
+    rel_str, start_line, file_lines = args
+    source = "".join(file_lines)
+    domain = infer_domain_from_path(rel_str)
+    _, epoch_code = detect_epoch(rel_str)
+    try:
+        tree = ast.parse(source, filename=rel_str)
+    except SyntaxError:
+        end_line = start_line + len(file_lines) - 1
+        return [
+            f"{start_line}..{end_line} | {domain} | code-impl | [{epoch_code}] {rel_str}"
+        ]
+
+    entries = [
+        f"{start_line + lineno - 1}..{start_line + end - 1} | {domain} | code-impl | [{epoch_code}] {desc} in {rel_str}"
+        for lineno, _name, end, desc in _iter_ast_symbols(tree)
+    ]
+    if not entries and file_lines:
+        end_line = start_line + len(file_lines) - 1
+        entries.append(
+            f"{start_line}..{end_line} | {domain} | code-impl | [{epoch_code}] module {rel_str}"
+        )
+    return entries
+
+
+def _enrich_ast_with_fast_model(
+    py_tasks: list[tuple[str, int, list[str]]],
+) -> dict[tuple[str, int], str]:
+    jobs: list[tuple[str, str, list[tuple[int, str]]]] = []
+    budget = AST_CHUNK_TOKENS * 3.5
+    for rel_str, start_line, file_lines in py_tasks:
+        try:
+            tree = ast.parse("".join(file_lines), filename=rel_str)
+        except SyntaxError:
+            continue
+        marks = _iter_ast_symbols(tree)
+        if not marks:
+            continue
+        cur_marks: list[tuple[int, str]] = []
+        cur_parts: list[str] = []
+        cur_len = 0
+        for lineno, qname, end, _desc in marks:
+            seg = "".join(file_lines[lineno - 1 : end])
+            piece = f"%%% SYMBOL {qname} @corpus_line {start_line + lineno - 1} %%%\n{seg}\n"
+            if cur_parts and cur_len + len(piece) > budget:
+                jobs.append((rel_str, "".join(cur_parts), cur_marks))
+                cur_parts, cur_marks, cur_len = [], [], 0
+            cur_parts.append(piece)
+            cur_marks.append((start_line + lineno - 1, qname))
+            cur_len += len(piece)
+        if cur_parts:
+            jobs.append((rel_str, "".join(cur_parts), cur_marks))
+
+    notes: dict[tuple[str, int], str] = {}
+    slots = _server_total_slots(FAST_MODELS[0])
+    workers = (
+        min(AST_MAX_WORKERS, slots) if slots else min(MAX_WORKERS, AST_MAX_WORKERS)
+    )
+    t0 = time.time()
+
+    def run_job(
+        job: tuple[str, str, list[tuple[int, str]]],
+    ) -> list[tuple[tuple[str, int], str]]:
+        rel_str, marked_src, marks = job
+        _, data = _chat_with_failover(
+            FAST_MODELS, marked_src, max_tokens=512, system=FAST_SUMMARY_PROMPT
+        )
+        msg = data["choices"][0]["message"]
+        raw = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
+        got: dict[str, str] = {}
+        for ln in raw.splitlines():
+            m = RE_FAST_SYM.match(ln.strip())
+            if m:
+                got[m.group(1)] = m.group(2).strip()
+        return [((rel_str, line), got[qname]) for line, qname in marks if qname in got]
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for fut in as_completed([pool.submit(run_job, j) for j in jobs]):
+            try:
+                for key, note in fut.result():
+                    notes[key] = note
+            except Exception as err:
+                print(f"WARNING: AST enrich job failed: {err}", file=sys.stderr)
+
+    print(
+        f"[ast-enrich] {len(jobs)} jobs -> {len(notes)} symbol notes in {time.time() - t0:.1f}s (workers x{workers})"
+    )
+    return notes
+
+
+def _split_doc_sections(
+    doc_numbered_input: list[tuple[int, str]],
+) -> list[tuple[int, int, str, str, str]]:
+    """Splits docs deterministically on %%% / %% / # headers (+ MAX_SECTION_CHARS cap)."""
+    raw_secs: list[list[tuple[int, str]]] = []
+    cur: list[tuple[int, str]] = []
+    cur_chars = 0
+
+    for lineno, txt in doc_numbered_input:
+        if RE_DEAD_LINE.match(txt):
+            continue
+        is_hdr = bool(re.match(r"^\s*(?:%%%?|#+)\s+", txt))
+        if cur and (is_hdr or cur_chars + len(txt) > MAX_SECTION_CHARS):
+            raw_secs.append(cur)
+            cur, cur_chars = [], 0
+        cur.append((lineno, txt))
+        cur_chars += len(txt)
+    if cur:
+        raw_secs.append(cur)
+
+    sections: list[tuple[int, int, str, str, str]] = []
+    for sec in raw_secs:
+        non_empty = [(ln, t) for ln, t in sec if t.strip()]
+        if not non_empty:
+            continue
+        start_ln, end_ln = non_empty[0][0], non_empty[-1][0]
+        body = "".join(t for _, t in non_empty)
+        tags: list[str] = []
+        if RE_INVARIANT.search(body):
+            tags.append("invariant")
+        if RE_QUESTION.search(body):
+            tags.append("question")
+        if RE_OPTION.search(body):
+            tags.append("option")
+        if RE_CARDINALITY.search(body):
+            tags.append("diagram")
+        sig_str = ",".join(tags) if tags else "none"
+        heading = re.sub(r"^[%#\s]+", "", non_empty[0][1].strip())[:80] or "notes block"
+        sections.append((start_ln, end_ln, sig_str, heading, body))
+    return sections
+
+
+def _classify_sections_fast(
+    sections: list[tuple[int, int, str, str, str]], mode: str
+) -> list[str]:
+    slots = _server_total_slots(FAST_MODELS[0])
+    workers = min(MAX_WORKERS, slots) if slots else MAX_WORKERS
+    t0 = time.time()
+
+    def classify_one(idx: int, sec: tuple[int, int, str, str, str]) -> tuple[int, str]:
+        start_ln, end_ln, sig_str, heading, body = sec
+        cache = INDEX_DIR / f"sec_{mode}_{idx:05d}.txt"
+        if cache.exists():
+            cached = cache.read_text(encoding="utf-8").strip()
+            if LINE_RE.match(cached):
+                return idx, cached
+
+        if mode == "classify_only":
+            _, data = _chat_with_failover(
+                FAST_MODELS, body[:12_000], max_tokens=4, system=CLASSIFY_ONLY_PROMPT
+            )
+            raw = (data["choices"][0]["message"].get("content") or "").strip()
+            digit = re.search(r"[1-9]", raw)
+            domain = DOMAIN_CHOICES[digit.group(0)] if digit else "workflows-dev"
+            summary = heading
+        else:
+            _, data = _chat_with_failover(
+                FAST_MODELS,
+                body[:14_000],
+                max_tokens=48,
+                system=CLASSIFY_SUMMARY_PROMPT,
+            )
+            raw = (data["choices"][0]["message"].get("content") or "").strip()
+            first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+            m = RE_CLASSIFY_LINE.match(first_line)
+            if m and m.group(1).lower() in VALID_DOMAINS:
+                domain = m.group(1).lower()
+                summary = m.group(2).strip()[:90]
+            else:
+                found = next(
+                    (d for d in VALID_DOMAINS if d in first_line.lower()),
+                    "workflows-dev",
+                )
+                domain = found
+                summary = (first_line or heading)[:90]
+
+        entry = f"{start_ln}..{end_ln} | {domain} | {sig_str} | {summary}"
+        cache.write_text(entry + "\n", encoding="utf-8")
+        return idx, entry
+
+    results: dict[int, str] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(classify_one, i, s) for i, s in enumerate(sections, 1)]
+        for done_cnt, fut in enumerate(as_completed(futures), 1):
+            idx, entry = fut.result()
+            results[idx] = entry
+            if done_cnt % 25 == 0 or done_cnt == len(sections):
+                el = max(time.time() - t0, 0.1)
+                print(
+                    f"[doc-{mode}] {done_cnt}/{len(sections)} sections | {el:.1f}s | {done_cnt / el:.1f} sec/s"
+                )
+
+    return [results[i] for i in sorted(results)]
+
+
+def _full_format_docs(sections: list[tuple[int, int, str, str, str]]) -> list[str]:
+    numbered_lines: list[str] = []
+    for start_ln, _end_ln, sig_str, _heading, body in sections:
+        for offset, ln in enumerate(body.splitlines(keepends=True)):
+            if offset == 0 and sig_str != "none":
+                ln = f"{ln.rstrip()} [TAGS: {sig_str}]\n"
+            numbered_lines.append(f"{start_ln + offset}| {ln}")
+
+    doc_cpt = NOU_CHARS_PER_TOKEN.get(INDEX_MODEL, 3.10)
+    max_chars = int(MAX_TOKENS_PER_CHUNK * doc_cpt)
+    chunks, cur, cur_len = [], [], 0
+    for ln in numbered_lines:
+        if cur and cur_len + len(ln) > max_chars:
+            chunks.append("".join(cur))
+            cur, cur_len = [], 0
+        cur.append(ln)
+        cur_len += len(ln)
+    if cur:
+        chunks.append("".join(cur))
+
+    out_entries: list[str] = []
+    for idx, ch in enumerate(chunks, 1):
+        out_file = INDEX_DIR / f"chunk_full_{idx:04d}.txt"
+        if out_file.exists():
+            valid = [
+                ln.strip()
+                for ln in out_file.read_text(encoding="utf-8").splitlines()
+                if LINE_RE.match(ln)
+            ]
+            if valid:
+                out_entries.extend(valid)
+                continue
+        data = _chat(INDEX_MODEL, ch, max_tokens=4096, system=SYSTEM_PROMPT)
+        msg = data["choices"][0]["message"]
+        raw = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
+        valid = [ln.strip() for ln in raw.splitlines() if LINE_RE.match(ln)]
+        out_file.write_text("\n".join(valid) + "\n", encoding="utf-8")
+        out_entries.extend(valid)
+        print(
+            f"[doc-full] chunk {idx}/{len(chunks)} -> {len(valid)} blocks via {INDEX_MODEL}"
+        )
+    return out_entries
+
+
+def main() -> None:
+    INDEX_DIR.mkdir(exist_ok=True)
+    t_start = time.time()
+    doc_files, code_files = collect_repo_files(REPO_ROOT)
+
+    corpus_lines: list[str] = []
+    doc_numbered_input: list[tuple[int, str]] = []
+    py_tasks: list[tuple[str, int, list[str]]] = []
+    direct_code_entries: list[str] = []
+
+    for p in doc_files:
+        rel_str = p.relative_to(REPO_ROOT).as_posix()
+        rank, epoch_code = detect_epoch(rel_str)
+        header = f"\n%%% [EPOCH: {rank:02d}/{epoch_code} | KIND: DOC | PATH: {rel_str}] %%%\n"
+        corpus_lines.append(header)
+        doc_numbered_input.append((len(corpus_lines), header))
+
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if not text.endswith("\n"):
+            text += "\n"
+        for line in text.splitlines(keepends=True):
+            corpus_lines.append(line)
+            doc_numbered_input.append((len(corpus_lines), line))
+
+    for p in code_files:
+        rel_str = p.relative_to(REPO_ROOT).as_posix()
+        rank, epoch_code = detect_epoch(rel_str)
+        header = f"\n%%% [EPOCH: {rank:02d}/{epoch_code} | KIND: CODE | PATH: {rel_str}] %%%\n"
+        corpus_lines.append(header)
+        start_line = len(corpus_lines) + 1
+
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if not text.endswith("\n"):
+            text += "\n"
+        flines = text.splitlines(keepends=True)
+        corpus_lines.extend(flines)
+        end_line = len(corpus_lines)
+
+        if p.suffix.lower() == ".py" and flines:
+            py_tasks.append((rel_str, start_line, flines))
+        elif flines:
+            dom = infer_domain_from_path(rel_str)
+            direct_code_entries.append(
+                f"{start_line}..{end_line} | {dom} | code-impl | [{epoch_code}] {rel_str}"
+            )
+
+    MERGED_CORPUS.write_text("".join(corpus_lines), encoding="utf-8")
+
+    with ProcessPoolExecutor(max_workers=CPU_CORES) as pool:
+        ast_nested = list(
+            pool.map(
+                _index_python_ast,
+                py_tasks,
+                chunksize=max(1, len(py_tasks) // CPU_CORES),
+            )
+        )
+        ast_entries = [item for sub in ast_nested for item in sub] + direct_code_entries
+
+    ast_notes = _enrich_ast_with_fast_model(py_tasks)
+    if ast_notes:
+        enriched_entries: list[str] = []
+        for ln in ast_entries:
+            m = LINE_RE.match(ln)
+            if m:
+                key = (m.group(5).split(" in ")[-1].strip(), int(m.group(1)))
+                if key in ast_notes:
+                    ln = f"{ln.rstrip()} -- {ast_notes[key]}"
+            enriched_entries.append(ln)
+        ast_entries = enriched_entries
+
+    sections = _split_doc_sections(doc_numbered_input)
+    print(
+        f"Docs split into {len(sections)} sections -> running mode={DOC_INDEX_MODE!r}"
+    )
+    if DOC_INDEX_MODE == "full_format":
+        doc_entries = _full_format_docs(sections)
+    else:
+        doc_entries = _classify_sections_fast(sections, DOC_INDEX_MODE)
+
+    all_entries = doc_entries + ast_entries
+    all_entries.sort(key=lambda ln: int(LINE_RE.match(ln).group(1)))  # type: ignore[union-attr]
+    MASTER_INDEX.write_text("\n".join(all_entries) + "\n", encoding="utf-8")
+
+    domains: dict[str, int] = {}
+    for ln in all_entries:
+        m = LINE_RE.match(ln)
+        if m:
+            s, e, dom = int(m.group(1)), int(m.group(2)), m.group(3).lower()
+            domains[dom] = domains.get(dom, 0) + max(1, e - s + 1)
+
+    print(
+        f"\nFinished in {time.time() - t_start:.1f}s -> {MASTER_INDEX} ({len(all_entries)} total spans)"
+    )
+    for d, cnt in sorted(domains.items(), key=lambda x: -x):
+        print(f"  {d:24s}: {cnt:,} lines")
+
+
+if __name__ == "__main__":
+    main()
