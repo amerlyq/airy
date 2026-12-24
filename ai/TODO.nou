@@ -792,7 +792,7 @@
         • Recurrent DeltaNet rollback penalty: Qwen 3.5 uses linear recurrent Gated DeltaNet layers instead of pure Transformer KV cache. Every time Qwen3.5-9B rejects a drafted token, llama.cpp has to snapshot and roll back recurrent state buffers—costing far more time than generating tokens sequentially, while also duplicating prompt prefill work across both models (81.3s vs 63.1s).
 
 
-4h10m 2026-12-23-Wed-W51
+11h50m 2026-12-23-Wed-W51
   [X] 18:10 ⫽ 50m #habr : #gpt ⌇⡫⠬⡿⠙
     [%] NICE: Теоретические основы вайб-кодинга. Быстро, дешево, хорошо / Хабр ⌇⡫⠬⡠⢋
       https://habr.com/ru/articles/1116592/
@@ -801,9 +801,75 @@
       [$] TRY: MuseGlimmer
     [,] NICE: Viridian-8B: современная архитектура локальных LLM-моделей / Хабр ⌇⡫⠬⡠⢃
       https://habr.com/ru/companies/sberbank/articles/1112484/
-  [•] 02:00 3h20m #gpt PERF: ./stress ⌇⡫⠬⡾⣔
+  [X] 02:00 11h #gpt PERF※⡫⠬⢅⠖ ./stress ⌇⡫⠬⡾⣔
     [+] ↯ make stress-test with 4 scenarios ※⡫⠬⢅⠖
     [X] TRY: Temporarily add --spec-type draft-mtp --spec-draft-n-max 2 and set --moe-cache-mib 1500 in your qwen4_ctx macro, then run ./test (300 tokens of Rust/Python):
       • If predicted_per_second beats 60.2 tok/s (say, 68–75+ tok/s), keep it!
       • If DDR4 verification overhead drags it below 60 tok/s, revert to --moe-cache-mib 2200 without MTP.
     [X] PERF: --moe-cache-cpu-share {0.75|0.5|0.25|0.0}
+    [X] Qs: are there any optimizations to trade some speed for even larger context ?
+      (though it's already slow as hell with full context)
+    [X] Qs: I have 10MB of notes with repeated variations of requirements/architecture/tasks/thoughts
+      and need to summarize them exhaustively into non-contradictory checklists
+      for converging implementation of cohesive coherent app.
+      I intend to pre-process notes first, before attempting to design architecture or set of tasks.
+      What local model could help with pre-processing (i.e. condensing) notes faster than qwen4-35b-a3b ?
+      INFO:
+        As of December 24, 2026, Qwen3.5-4B (UD-Q4_K_XL) and Gemma 4 E4B
+          (UD-Q4_K_XL) remain the two fastest, sharpest open-weight models in the
+          ~4B class for 1:10 extractive note filtering—no smaller Qwen4
+          (4B/8B/9B) open-weight models have been released yet.
+            mkdir -p /var/lib/llama-models/gemma-4-e4b
+            hf download unsloth/gemma-4-E4B-it-GGUF \
+              --include "*UD-Q4_K_XL*.gguf" \
+              --local-dir /var/lib/llama-models/gemma-4-e4b
+            chmod -R a+rX /var/lib/llama-models/gemma-4-e4b
+        Model built specifically for fast long-context document scanning,
+          IBM Granite-4.0-H-Micro (3B hybrid Mamba-2/Transformer) and LiquidAI
+          LFM2.5 (2.6B / 8B-A1B) are the top alternatives from other vendors on 2026-12-24.
+        CMP:
+          Model (Vendor)|Architecture & Size|Est. Prefill (2080 Ti)|Est. Decode (2080 Ti)|Verdict for 10 MB Note Condensing
+          Qwen3.5-4B (Alibaba)|4B Hybrid DeltaNet (~2.8 GB)|~2,900 tok/s|~130 tok/s|Best all-rounder — handles both prose and embedded code/schemas without losing edge constraints.
+          Gemma 4 E4B (Google)|4.5B Effective PLE (~3.1 GB)|~2,700 tok/s|~125 tok/s|Best for pure prose — strongest nuance when separating "rejected ideas" from "final decisions."
+          LFM2.5-8B-A1B (Liquid AI)|8B MoE, 1B active (~4.8 GB)|~3,500+ tok/s|~165+ tok/s|Fastest non-Qwen/Gemma option — ideal if notes are mostly text outlines with minimal code.
+          Granite-4.0-H-Tiny (IBM)|7B Mamba-2 MoE, 1B active (~4.2 GB)|~3,200 tok/s|~150 tok/s|Strongest structured extraction — built for enterprise fact/constraint extraction with tiny KV cache.
+          Ministral-3-3B (Mistral)|3B Dense Transformer (~2.1 GB)|~2,600 tok/s|~140 tok/s|Good instruction following, but larger KV cache growth at 64K+ context.
+          ---
+          Model (Quant)	Weight VRAM	4-Slot KV Cache (-c 131072 -np 4)	Est. Prefill (pp)	Est. Decode (tg, 1 slot vs 4 slots)	Est. Time for 10 MB
+          LFM2.5-1.2B (Q4_K_M)	~0.8 GB	~0.9 GB (hybrid conv + 6 attn layers)	~7,000–8,000 tok/s	~330 tok/s (1) → ~650 tok/s (4)	~7–8 min
+          LFM2-2.6B (Q4_K_M)	~1.7 GB	~1.6 GB	~5,500 tok/s	~260 tok/s (1) → ~480 tok/s (4)	~10–11 min
+          Qwen3.5-2B (UD-Q4_K_XL)	~1.6 GB	~1.8 GB (hybrid DeltaNet + attn)	~4,500 tok/s	~220 tok/s (1) → ~410 tok/s (4)	~12–13 min
+        SUM:
+          Qwen3.5-2B (UD-Q4_K_XL, ~1.6 GB) or LFM2.5-2.6B (UD-Q4_K_XL, ~1.7 GB)
+          is the fastest reliable model for Pass 1 line-span indexing (~4,500+
+          tok/s prefill, ~220+ tok/s decode on your RTX 2080 Ti, finishing 10
+          MB in ~12–15 minutes), while Qwen3.5-4B (~2.8 GB, ~20 min) is the
+          safer fallback if your shorthand blocks have deeply nested sub-topics.
+           ≈ 1. Fastest Option (1.2B, ~0.8 GB — finishes 10 MB in ~8–10 min):
+            mkdir -p /var/lib/llama-models/lfm2.5-1.2b
+            hf download LiquidAI/LFM2.5-1.2B-Instruct-GGUF --include "*Q4_K_M*.gguf" --local-dir /var/lib/llama-models/lfm2.5-1.2b
+            chmod -R a+rX /var/lib/llama-models/lfm2.5-1.2b
+           2. LiquidAI 2.6B Option (~1.7 GB — LFM2, not LFM2.5)
+            mkdir -p /var/lib/llama-models/lfm2-2.6b
+            hf download LiquidAI/LFM2-2.6B-GGUF --include "*Q4_K_M*.gguf" --local-dir /var/lib/llama-models/lfm2-2.6b
+            chmod -R a+rX /var/lib/llama-models/lfm2-2.6b
+           ✓ 3. Best Shorthand & JSON Adherence (unsloth/Qwen3.5-2B-GGUF, ~1.6 GB — ~12–15 min):
+            mkdir -p /var/lib/llama-models/qwen3.5-2b
+            hf download unsloth/Qwen3.5-2B-GGUF --include "*UD-Q4_K_XL*.gguf" --local-dir /var/lib/llama-models/qwen3.5-2b
+            chmod -R a+rX /var/lib/llama-models/qwen3.5-2b
+      ALG:
+        1. Chunk at ~45K–60K tokens (not 120K): Even though 131072 fits in
+          VRAM, 4B models maintain noticeably sharper recall across the middle of
+          a chunk ("lost in the middle") at ~50K tokens per chunk (~50 chunks
+          total for 10 MB) than at 115K tokens per chunk—and since total batch
+          time depends on total tokens processed (2.5M), 50 chunks of 50K runs in
+          the exact same ~45 minutes as 22 chunks of 115K.
+        2. Use --temp 0.1 + explicit keep/drop rules in the prompt: Instruct
+          Qwen3.5-4B to never summarize or paraphrase decisions away—instead,
+          output atomic bullet points grouped under KEEP (Requirements &
+          Constraints), REJECTED (Explicitly Ruled Out), and OPEN QUESTIONS,
+          preserving exact file/section headers so qwen4-35b-a3b can resolve
+          conflicts in Stage 2.
+    [≈] TRY: re-run again 0.95 -- why only 1m8s of wait
+      ⁘ yeah, it was a fluke
+    [X] Qs: is it possible to train my own little model on my own notes/code ※⡫⠬⣤⢧
