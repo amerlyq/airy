@@ -113,14 +113,14 @@ lvs
 
 ### SNAPSHOTS #################################################################
 ## NOTE: create btrfs layout for snapshots
-mount -o compress=zstd,autodefrag /dev/ws/data /mnt
+mount -o compress=zstd /dev/ws/data /mnt
 btrfs quota disable /mnt
 btrfs subvolume create /mnt/@
 btrfs subvolume create /mnt/@snapshots
 mkdir -vp /mnt/@/.snapshots
 umount /mnt
 
-mount -o compress=zstd,autodefrag /dev/ws/root /mnt
+mount -o compress=zstd /dev/ws/root /mnt
 btrfs quota disable /mnt
 btrfs subvolume create /mnt/@
 btrfs subvolume create /mnt/@snapshots
@@ -150,9 +150,11 @@ pacman -Syyu neovim
 
 ### LAYOUT ####################################################################
 ## NOTE: assemble mounted filesystem
+# DISABLED:(,autodefrag):BAD: starves foreground I/O on near full disks and metadata
+#   ALT:(manual): $ sudo btrfs filesystem defragment -czstd /path/to/file
 swapon /dev/ws/swap
-mount -o noatime,compress=zstd,autodefrag,ssd,discard=async,subvol=/@ /dev/ws/root /mnt
-mount -o noatime,nofail,compress=zstd,autodefrag,ssd,subvol=/@ /dev/ws/data /mnt/data
+mount -o noatime,compress=zstd,ssd,discard=async,subvol=/@ /dev/ws/root /mnt
+mount -o noatime,nofail,compress=zstd,ssd,subvol=/@ /dev/ws/data /mnt/data
 mount -o noatime,nofail,noauto,x-systemd.automount /dev/ws/cache /mnt/cache
 # FIXME: ensure fstab will contain automount
 #   FIXED:ERR: FAT-fs (nvme0n1p1): Volume was not properly unmounted. Some data may be corrupt.
@@ -164,8 +166,8 @@ mount --mkdir -o noauto,nofail,x-systemd.automount,noatime,fmask=0077,dmask=0077
 # WARN:(x-systemd.automount): useless for BTRFS
 #   COS !snapperd on reboot will trigger /.snapshots mounting after only 5s
 #   ~~ though, /cache/ will be triggered only after 10m
-mount -o noauto,x-systemd.automount,noatime,compress=zstd,autodefrag,ssd,discard=async,subvol=/@snapshots /dev/ws/root /mnt/.snapshots
-mount -o noauto,x-systemd.automount,noatime,compress=zstd,autodefrag,ssd,subvol=/@snapshots /dev/ws/data /mnt/data/.snapshots
+mount -o noauto,x-systemd.automount,noatime,compress=zstd,ssd,discard=async,subvol=/@snapshots /dev/ws/root /mnt/.snapshots
+mount -o noauto,x-systemd.automount,noatime,compress=zstd,ssd,subvol=/@snapshots /dev/ws/data /mnt/data/.snapshots
 
 ## HACK: inof symlink and re-creation of pointed dir on boot MAYBE: ,size=10G
 # tmpfs   /t    tmpfs  rw,noatime,nodev,nosuid,uid=amer,gid=users,mode=1700 0 0
@@ -209,12 +211,14 @@ mkdir -p /mnt/boot/loader/entries
 #   https://linuxreviews.org/HOWTO_make_Linux_run_blazing_fast_(again)_on_Intel_CPUs
 #   PERF:BAD:(mitigations=off): only 2-3% faster, no sense
 # MAYBE:(for C4+): pcie_aspm.policy=powersave
+# sudo pacman -S tlp
+# sudo systemctl enable --now tlp.service
 cat > /mnt/boot/loader/entries/arch.conf <<EOT
 title Arch Linux Enc
 linux /vmlinuz-linux
 initrd /intel-ucode.img
 initrd /initramfs-linux.img
-options cryptdevice=UUID=<UUID>:luks:allow-discards root=/dev/ws/root rw rootflags=subvol=@ resume=/dev/mapper/encswap quiet random.trust_cpu=on nowatchdog hpet=disable
+options cryptdevice=UUID=<UUID>:luks:allow-discards root=/dev/ws/root rw rootflags=subvol=@ resume=/dev/mapper/encswap quiet random.trust_cpu=on nowatchdog hpet=disable pcie_aspm=force
 EOT
 
 ## ALT: "timeout 0 && default arch"
@@ -253,6 +257,7 @@ arch-chroot /mnt
   hwclock --systohc --utc
   # ADD:(/etc/ntp.conf): interface ignore ipv6
   systemctl enable ntpd sshd
+  systemctl disable --now systemd-timesyncd
 
   nvim /etc/ssh/sshd_config
   ##ADD:
@@ -373,6 +378,7 @@ EOT
     # FIXME: adjust chmod/chown again
     btrfs subvolume delete "$d" && mkdir "$d" && mount "$d" && chmod 750 "$d" && chown root:users "$d"
     $cmd set-config NUMBER_LIMIT{,_IMPORTANT}=4-10 TIMELINE_LIMIT_{HOURLY=8,DAILY=7,WEEKLY=5}
+    $cmd set-config QGROUP="" SPACE_LIMIT="0.0" FREE_LIMIT="0.0"
     $cmd get-config
   }
   snap root /

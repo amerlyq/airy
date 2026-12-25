@@ -351,6 +351,7 @@ EOT
   useradd --create-home --home-dir /home/user --user-group --groups users,wheel --shell /bin/bash --comment admin -- amer
   # OR: uncomment first '%wheel' $ EDITOR=vis visudo
   echo "%wheel ALL=(ALL) ALL" > /etc/sudoers.d/wheel
+  # OR: %wheel ALL=(ALL) NOPASSWD: /usr/bin/poweroff, /usr/bin/reboot
   # OR: echo "amer ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/user
   passwd amer
   passwd
@@ -433,6 +434,7 @@ EOT
     # FIXME: adjust chmod/chown again
     btrfs subvolume delete "$d" && mkdir "$d" && mount "$d" && chmod 750 "$d" && chown root:users "$d"
     $cmd set-config NUMBER_LIMIT{,_IMPORTANT}=4-10 TIMELINE_LIMIT_{HOURLY=8,DAILY=7,WEEKLY=5}
+    $cmd set-config QGROUP="" SPACE_LIMIT="0.0" FREE_LIMIT="0.0"
     # btrfs qgroup show -reF $d
     # btrfs quota enable $d
     # WARN: it seems it wasn't enabled on clean system -- must re-enable manually
