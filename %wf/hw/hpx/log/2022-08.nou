@@ -379,3 +379,74 @@
         https://github.com/exfatprogs/exfatprogs
         $ fsck.exfat -p -s /dev/sda1
     [X] 22:05 25m .
+
+
+4h20m 2026-12-24-Thu-W51
+  [+] 17:35 35m #hpx CFG:DEBUG: flickering on boot (i915.enable_psr=0)
+  [X] 18:25 1h25m #hpx CFG:DEBUG: power-drain (pcie_aspm=force)
+    • Inserted SDXC Card (mmc0 / rtsx_pci): Your boot log shows a 512GB SDXC
+      card (mmcblk0: mmc0:5048 SD512 461 GiB) sitting in the Realtek PCIe card
+      reader (0000:57:00.0). On Tiger Lake, an active SD card in the Realtek
+      reader prevents the PCH/SoC from asserting deep LTR (Latency Tolerance
+      Reporting) thresholds required for PC9/PC10 and draws ~0.5W–1W continuously.
+      TRY:(test suspend w/o eject): $ echo 1 | sudo tee /sys/kernel/debug/pmc_core/ltr_ignore
+    • picom Compositor + ntpd + upowerd:
+      • picom continuously wakes the iGPU (i915), preventing display/GPU RC6 residency from staying deep enough for PC10.
+      • upower.service started at 18:53:36 (Starting Daemon for power management), and ntpd is running alongside systemd-timesyncd (duplicate time-sync daemons).
+    • Tiger Lake PC10 Requirements (ltr_ignore / substate_requirements): Even
+      when everything is idle, Intel's pmc_core debugfs exposes the exact IP
+      block holding back PC10.
+  [+] 20:25 10m Qs #hpx CFG:FIXME other :journalctl messages
+  [X] 21:45 50m Qs #hpx CFG:FIXME remaining issuse ⌇⡫⠮⣦⡑
+    [X] REMOVE btrfs autodefrag
+      $ sudo btrfs filesystem usage / /data
+      $ sudo btrfs scrub start /
+    [✓] DEBUG: blockers for PC10
+      $ sudo cat /sys/kernel/debug/pmc_core/substate_requirements
+      $ sudo cat /sys/kernel/debug/pmc_core/ltr_show
+      $ sudo cat /sys/kernel/debug/pmc_core/pch_ip_power_gating_status
+        ¦ Look at substate_requirements: any IP block showing Required under C10
+        ¦ with a No (or mismatch) in the Live status column is the exact hardware
+        ¦ block keeping Package C10 at 0.
+      [✓] blockers
+        * Tiger Lake SoC out of Package C10: SOUTHPORT_B (the Realtek SD card reader PCIe root port 0000:1c.0)
+        * XHCI (USB controller)
+        * HDA_PGD0–3 (Intel SOF audio DSP)
+        * LPSS (I2C touchscreen/touchpad controllers)
+      [X] Test unbinding touchscreen live:
+        $ echo 'i2c-ELAN2514:00' | sudo tee /sys/bus/i2c/drivers/i2c_hid_acpi/unbind
+        $ echo 'i2c-ELAN2514:00' | sudo tee /sys/bus/i2c/drivers/i2c_hid_acpi/bind
+      [X] Check actual runtime status of all USB devices
+        $ grep -H . /sys/bus/{pci,usb}/devices/*/power/runtime_status 2>/dev/null | grep active
+  [X] 22:35 1h20m #hpx CFG: copy, reformat and remove mmc for power saving
+    [✓] 1h CMP:OV copy files
+      $ cd /media/mmc/vd
+      $ cut -f2- /media/lexar/fstat/mmc-difmtime | LZ /t/dfmt
+      $ cut -f2- /media/lexar/fstat/mmc-notfound | LZ /t/notf
+    [✓] WARN: destructive check of write-protect fuse (Read-only file system or Input/output error)
+      $# f3probe --destructive --time-ops /dev/mmcblk0
+        Device geometry:
+                   *Usable* size: 461.12 GB (967049216 blocks)
+                  Announced size: 461.12 GB (967049216 blocks)
+                          Module: 512.00 GB (2^39 Bytes)
+          Approximate cache size: 0.00 Bytes (0 blocks)
+             Physical block size: 512.00 Bytes (2^9 Bytes)
+        I/O average speeds:
+          Sequential write: 41.95 MB/s (4194310 blocks / 48.81s)
+              Random write: 201.71 KB/s (2249 blocks / 5.57s)
+               Random read: 1.08 MB/s (3418 blocks / 1.55s)
+        Probe time: 55.94s
+         Operation: total time / blocks = avg time
+              Read: 1.54s / 3418 = 452.5us
+             Write: 53.51s / 4196559 = 12.7us
+    [X] reformat
+      $ sudo parted -s /dev/mmcblk0 mklabel gpt mkpart primary 4MiB 100%
+      $ sudo mkfs.ext4 -O ^has_journal -L sd512 /dev/mmcblk0p1
+      [$] OR:(whare with Windows):
+        $ sudo mkfs.exfat -n SD512 /dev/mmcblk0p1
+        WARN: • always run sync + umount before suspending or ejecting
+          so the rtsx_pci reader never drops dirty directory clusters.
+        [$] /etc/fstab: ro,noauto,noexec,noatime,fmask=0133,dmask=0022,uid=1000,gid=users
+    [✓] update UUID=0123-4567 with the new UUID from $ lsblk -f
+      /etc/fstab: UUID=<NEW-UUID>  /media/mmc  ext4  ro,noauto,noexec,noatime,errors=remount-ro  0 2
+      $ sudo chown amer:users /media/mmc
