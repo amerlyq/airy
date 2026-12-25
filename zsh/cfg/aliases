@@ -2,6 +2,21 @@
 # vim:ft=zsh
 # SEE: /d/research/airy/zsh/prezto/modules/git/alias.zsh
 
+## colors
+alias grep='grep --color=auto'
+alias diff='diff --color=auto'
+# alias ls='LS_COLORS="di=1;34:ln=1;36:ex=1;32" ls --color=auto'
+# zstyle ':completion:*' list-colors 'di=1;34:ln=1;36:ex=1;32'
+alias ls='ls --color=auto'
+alias ll='ls -l'
+alias la='ls -la'
+# alias ip='ip -color=auto'
+
+
+## system
+alias poweroff='sudo poweroff'
+
+
 ## pacman
 alias auri='pikaur --sync --noedit --nodiff'
 alias aurq='pikaur --query --info'
