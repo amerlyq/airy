@@ -1,14 +1,17 @@
 [Unit]
 Description=Demon - Avfs archive auto-mount
-RequiresMountsFor=%t
+# RequiresMountsFor=%t
 
 [Service]
 Type=forking
-RuntimeDirectory=%P
+# RuntimeDirectory=%P
 # RuntimeDirectoryPreserve=yes
-Environment=AVFSBASE=%t/%P
+# Environment=AVFSBASE=%t/%P
+Environment=AVFSBASE=%t/avfs
+ExecStartPre=/usr/bin/mkdir -p %t/avfs
 ExecStart=/usr/bin/mountavfs
 ExecStop=/usr/bin/umountavfs
+# ExecStopPost=-/usr/bin/rmdir %t/avfs
 
 ## TEMP:DISABLED:ERR: fusermount: mount failed: Operation not permitted
 ## SEE:SECU: https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html
