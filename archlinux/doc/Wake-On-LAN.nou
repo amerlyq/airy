@@ -1,0 +1,177 @@
+
+3h15m 2026-12-24-Thu-W51
+  [X] 01:35 1h45m #fra CFG boot by ssh ⌇⡫⠭⣂⠮
+    […] Enable "Wake on PCI-E" or "Power On By PCI-E/PCI"
+      Enter BIOS (Del at POST), switch to Advanced Mode (F2), and set the following:
+        Settings -> Platform Power:
+          • ErP: Disabled (critical; enabling ErP cuts 5V standby power to the NICs in S5).
+            ¦ Keep ErP disabled in the BIOS under Platform Power, as enabling
+            ¦ it cuts +5VSB power even during a normal S5 shutdown.
+          • Power On By PCI-E/PCI (or Wake on LAN depending on BIOS revision): Enabled
+            (the onboard Intel I211 and Aquantia 5GbE controllers sit on the PCIe bus).
+        Settings -> IO Ports:
+          • Network Stack Configuration -> Network Stack: Enabled
+            (some TRX40 BIOS revisions require this enabled to keep the NIC powered in S5, even if PXE boot options inside it stay disabled).
+          • (Optional) If using the onboard NICs, ensure Onboard LAN Controller is Enabled.
+            (Note: On GIGABYTE TRX40 boards, the 1GbE Intel I211-AT port is significantly more reliable for S5 WoL than the 5GbE Aquantia port).
+
+      WARN: "WoL" won't work from cold power switch!
+        When you flip the physical switch on the power supply, the motherboard
+          loses its +5VSB (5V standby) rail, wiping the volatile registers on the
+          network controller (the onboard Intel I211-AT or Aquantia 10GbE NIC).
+        Why It Happens
+          • Driver Initialization Required. When you flip the PSU switch back
+            on, the NIC receives standby power, but its firmware/driver hasn't
+            been initialized by the operating system to enable Magic Packet
+            listening or set the link speed (usually dropping to 10/100 Mbps
+            standby mode).
+          • ACPI State Transition. A normal OS shutdown leaves the system in
+            the S5 (Soft Off) state, where the OS kernel driver has explicitly
+            armed the NIC for WoL before cutting main power. Flipping the PSU
+            switch drops the system into G3 (Mechanical Off), resetting the NIC
+            to an unconfigured, deaf state.
+    [✓] Ensure WoL stays active on shutdown. Verify with  that Wake-on: g is set.
+      # If not, enable it persistently via a systemd.link file (/etc/systemd/network/50-wol.link with [Link] -> WakeOnLan=magic).
+      $ sudo ethtool enp70s0 | grep -i wake
+        Supports Wake-on: pg
+        Wake-on: g
+      $ sudo ethtool enp68s0 | grep -i wake
+        Supports Wake-on: pumbg
+        Wake-on: g
+      [:] WARN! should pick "enp68s0" COS direct-cable is down until Linux boots
+    [$] Default to Arch Linux in systemd-boot
+      ⁘ BAD: too inconvenient -- as I need to upgrade Windows through multiple reboots
+    $ paci mkinitcpio-systemd-tool tinyssh busybox
+      # NICE: include busybox so initrd-shell.sh has standard shell utilities inside initramfs)
+      # OR: $ auri mkinitcpio-systemd-extras tinyssh
+    $ sudo v /etc/mkinitcpio-systemd-tool/network/initrd-network.network
+      # OR:(mkinitcpio-systemd-extras): /etc/systemd/network/20-wired.network
+      [Match]
+      MACAddress=00:11:22:33:44:55
+      [Network]
+      DHCP=ipv4
+      # Address=192.168.1.4/24
+      # Gateway=192.168.1.1
+    $ ssh root@192.168.1.4 'cat >> /etc/mkinitcpio-systemd-tool/config/authorized_keys' < ~/.ssh/id_ed25519.pub
+      $ sudo chmod 600 /etc/mkinitcpio-systemd-tool/config/authorized_keys
+      # OR: $ sudo cp -vt /etc/mkinitcpio-systemd-tool/config/ ~/.ssh/authorized_keys
+      # OR:(mkinitcpio-systemd-extras): /root/.ssh/authorized_keys
+      #   NOTE: sd-tinyssh will copy it during "mkinitcpio -P" (specifically ssh-ed25519 keys)
+      #   WARN: 1. tinyssh only supports Ed25519 (and ECDSA) keys—make sure ~/.ssh/remote_ssh is ed25519.
+    $ sudo mkdir -p /etc/systemd/system/initrd-tinysshd.service.d
+    [+] OPT: avoid "known_hosts" mismatch (though -F /dev/null bypasses the problem)
+      $ sudo v /etc/systemd/system/initrd-tinysshd.service.d/override.conf
+        [Service]
+        Environment=
+        Environment=SSHD_PORT=2222
+    $ sudo v /etc/mkinitcpio.conf
+      HOOKS=(base systemd systemd-tool keyboard autodetect microcode modconf kms block sd-encrypt lvm2 filesystems fsck)
+        # NOTE: systemd-tool only runs at build time (inside /usr/lib/initcpio/install/systemd-tool), not during boot.
+      ## OR:(mkinitcpio-systemd-extras):
+      # HOOKS=(base systemd keyboard autodetect microcode modconf kms block sd-network sd-tinyssh sd-encrypt lvm2 filesystems fsck)
+      # SD_TINYSSH_COMMAND="systemd-tty-ask-password-agent --query"
+      # SD_TINYSSH_PORT=2222
+    $ sudo systemctl enable initrd-tinysshd.service
+      # NOTE: initrd-tinysshd.service automatically pulls in
+      # initrd-network.service and initrd-cryptsetup.path. All these units have
+      # ConditionPathExists=/etc/initrd-release, so they do nothing when your booted OS runs
+    DEBUG:WTF: networkd vs netctl
+      $ networkctl status
+      $ systemctl is-enabled systemd-networkd.service
+        disabled
+      $ systemctl show -p WantedBy -p TriggeredBy systemd-networkd.service
+      $ journalctl -b -1 | grep -E "initrd-network|systemd-networkd|igb|eth0|eth1|tcpsvd"
+    [+] To power off the machine if nobody unlocks the root volume within 5 minutes (300 seconds):
+      [+] ADD: "rootflags=...,x-systemd.device-timeout=0" (only affects ws-root) to have enough time to enter password
+          ‼ orse ws-root will timeout in 90s, despite cryptlvm still waiting on passwd!
+        $ sudo v /boot/loader/entries/arch.conf
+          title Arch Linux Enc
+          linux /vmlinuz-linux
+          initrd /amd-ucode.img
+          initrd /initramfs-linux.img
+          options rd.luks.name=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx=cryptlvm root=/dev/mapper/ws-root rw rootflags=subvol=@,x-systemd.device-timeout=0
+        [✗] DISABLED: "auto-poweroff.timer" should be enough, w/o any cryptsetup forced timeouts
+          # rd.luks.options=timeout=315s
+            NOTE: make it 315s inof 300s -- so late failure won't preempt poweroff timer
+        [✗] ALSO? rd.systemd.unit=poweroff.target
+      ## DISABLED: we use systemd-tool
+      # INFO: mkinitcpio-systemd-tool automatically scans /etc/systemd/system/ for any enabled unit containing ConditionPathExists=/etc/initrd-release and bundles + enables it inside the initramfs
+      # INFO: If boot fails and drops to the emergency shell, systemd immediately stops the timer before it can fire
+      # [$] ALSO: add sd-auto-poweroff to your HOOKS array
+      # $ v /etc/initcpio/install/sd-auto-poweroff && chmod +x /etc/initcpio/install/sd-auto-poweroff
+      #   #!/bin/bash
+      #   build() {
+      #       cat << 'EOF' > "${BUILDROOT}/etc/systemd/system/auto-poweroff.timer"
+      #   [Unit]
+      #   ...
+      #   EOF
+      #       systemctl --root="${BUILDROOT}" enable auto-poweroff.timer
+      #   }
+      #   help() { echo "Powers off system if initramfs does not switch root within 5 minutes"; }
+      $ sudo v /etc/systemd/system/auto-poweroff.timer
+        [Unit]
+        Description=Power off if not unlocked within 5 minutes
+        DefaultDependencies=no
+        ConditionPathExists=/etc/initrd-release
+        Before=initrd.target
+        Conflicts=emergency.target
+        [Timer]
+        OnActiveSec=300s
+        Unit=poweroff.target
+        [Install]
+        WantedBy=initrd.target
+    $ sudo mkinitcpio -P
+    DEBUG:
+      $ sudo mkinitcpio -vM
+      $ sudo lsinitcpio /boot/initramfs-linux.img | grep -E "tinyssh|initrd-network|auto-poweroff|authorized_keys|igb|atlantic"
+      $ sudo lsinitcpio -c /boot/initramfs-linux.img | bsdtar -xOf - etc/systemd/system/auto-poweroff.timer
+        OR
+        $ mkdir /tmp/initrd && cd /tmp/initrd && sudo lsinitcpio -x /boot/initramfs-linux.img
+        $ cat /tmp/initrd/etc/mkinitcpio-systemd-tool/network/initrd-network.network /tmp/initrd/etc/systemd/network/* 2>/dev/null
+      $ journalctl -b -1 -u initrd-tinysshd.service -u initrd-network.service
+    USAGE
+      $ wol -i 192.168.1.255 00:11:22:33:44:55
+      $ ssh -a -v -F /dev/null -i ~/.ssh/id_ed25519 -p 2222 root@192.168.1.4
+        :In emergency: <C-c> and $ systemctl stop auto-poweroff.timer
+    NICE:TRY: boot Windows manually from/after linux
+      $ systemctl reboot --boot-loader-entry=auto-windows
+      $ bootctl set-default auto-windows
+      $ bootctl set-oneshot auto-windows
+      (or from the boot menu when needed)
+    OR: reboot into Linux from Windows
+      admin: .bat script to "mountvol B: /s i" and write "default arch.conf" into B:\loader\loader.conf
+      ~ or efibootmgr
+      ~ or Set-FirmwareVariable / BootNext via bcdedit /set {fwbootmgr} bootsequence ...
+    OR: Run shutdown /r /fw /t 0 only goes to BIOS,
+      whereas using bcdedit /enum firmware lets you target a separate UEFI entry
+
+  [X] 03:20 10m #fra CFG: poweroff w/o sudo ⌇⡫⠭⣉⡁
+    • On your laptop: You are logged in locally at the keyboard/display
+      (Active=yes, Seat=seat0, Remote=no). Polkit automatically authorizes
+      org.freedesktop.login1.power-off (allow_active = yes).
+    • On your PC over SSH: Your SSH session has Seat= (empty) and Remote=yes.
+      Polkit treats remote sessions as untrusted/inactive (allow_any =
+      auth_admin_keep), requiring admin authentication—and since poweroff runs
+      non-interactively, it immediately fails with Access denied.
+    $ loginctl show-session $XDG_SESSION_ID -p Remote -p Active -p Seat
+      Seat=
+      Remote=yes
+      Active=yes
+    $ loginctl list-sessions
+    $ systemd-inhibit --list
+    $ pacman -Q polkit
+    $ sudo visudo -f /etc/sudoers.d/wheel
+      %wheel ALL=(ALL) NOPASSWD: /usr/bin/poweroff, /usr/bin/reboot
+      NEED:(still required): $ alias poweroff='sudo poweroff'
+    OR: $ sudo v /etc/polkit-1/rules.d/10-power.rules
+    ::
+      polkit.addRule(function(action, subject) {
+        if ((action.id == "org.freedesktop.login1.power-off" ||
+             action.id == "org.freedesktop.login1.power-off-multiple-sessions" ||
+             action.id == "org.freedesktop.login1.reboot" ||
+             action.id == "org.freedesktop.login1.reboot-multiple-sessions") &&
+            subject.isInGroup("wheel")) {
+            return polkit.Result.YES;
+        }
+      });
+  [✓] 03:40 1h20m #fra DEBUG:FIXME boot by ssh ※⡫⠭⣂⠮
