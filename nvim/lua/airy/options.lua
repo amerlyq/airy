@@ -84,7 +84,7 @@ vim.wo.signcolumn = 'auto'
 o.cursorline = true
 o.list = true
 o.listchars = { tab = '▸ ', trail = '·', extends = '»', precedes = '«', nbsp = '␣' }
-o.showbreak = ' '  -- ALT: '‥ .. ↪  ⮓ '
+o.showbreak = ' ' -- ALT: '‥ .. ↪  ⮓ '
 
 -- Set completeopt to have a better completion experience
 o.completeopt = 'menuone,noselect' -- menu,
@@ -101,12 +101,15 @@ o.foldlevel = 99 -- close folds below this depth, initially
 -- set fillchars=fold:\    " don't place extra dashes on scr right after foldtext
 
 -- DFL: q: allow gq, c: format comments, j: remove comment leader when joining
-o.formatoptions:append({ o = true })
+-- ALSO: "n": enable indent after numbered/bullet lists
+o.formatoptions:append({ o = true, n = true })
+o.formatlistpat = [[^\s*\([0-9]\+[\]:.)}\t ]\|[•\-*+]\)\s*]]
+o.autoindent = true
 
 
 --- Edit ============================
 -- Tab/Space
-o.expandtab = true  --Always use spaces for indent
+o.expandtab = true --Always use spaces for indent
 o.shiftround = true
 o.tabstop = 2
 o.softtabstop = 2
@@ -121,7 +124,7 @@ o.commentstring = '# %s'
 o.virtualedit = 'block'
 
 --- Move ============================
-o.scrolloff = 3     -- context lines visible at screen edge when scroll
+o.scrolloff = 3 -- context lines visible at screen edge when scroll
 -- set sidescrolloff=4 " keep N columns on side visible when scrolling
 -- set scrolljump=0    " minimum number of lines to scroll, OR: =-50 (50%)
 -- set sidescroll=16   " horizontal scroll by 1 char (DFL:(0) -- half screen)

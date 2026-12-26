@@ -1,4 +1,3 @@
-
 -- PERF: use C-STD "matchparen" inof slow vim-matchup CursorMoved
 --   ~~ at least until you use "%" for the first time
 vim.g.loaded_matchparen = 0

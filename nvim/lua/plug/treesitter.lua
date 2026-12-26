@@ -55,16 +55,24 @@ local ensureInstalled = {
   "strace",
   "toml",
   "v",
-  "vim",
+  -- DISABLED:WKRND:BUG: neovim=0.13/Dec depends on much older tree-sitter-vim=0.8.1/Apr
+  --   vim.g.matchup_treesitter_disabled = { "vim" }
+  --   require("match-up").setup({
+  --     treesitter = {
+  --       disabled = { "vim" },
+  --     },
+  --   })
+  --   vim.opt.rtp:prepend(vim.fn.stdpath("data") .. "/site")
+  -- "vim",
   "vimdoc",
   "xml",
   "yaml",
 }
 
--- local alreadyInstalled = require("nvim-treesitter.config").get_installed()
--- local parsersToInstall = vim.iter(ensureInstalled)
---   :filter(function(parser) return not vim.tbl_contains(alreadyInstalled, parser) end)
---   :totable()
+local alreadyInstalled = require("nvim-treesitter.config").get_installed()
+local parsersToInstall = vim.iter(ensureInstalled)
+    :filter(function(parser) return not vim.tbl_contains(alreadyInstalled, parser) end)
+    :totable()
 
 -- WTF: downloads and compiles each time
 --   FIXED: "paci tree-sitter-cli" OR (!ubuntu=20.04) by !cargo ※⡨⣝⢯⠖
@@ -76,7 +84,9 @@ local ensureInstalled = {
 --   ERROR tree-sitter CLI not found
 --     $ npm install -g tree-sitter-cli
 -- require("nvim-treesitter").install(parsersToInstall) -- OR: }):wait(300000) -- wait max. 5 minutes
-require("nvim-treesitter").install(ensureInstalled)
+if #parsersToInstall > 0 then
+  require("nvim-treesitter").install(parsersToInstall)
+end
 
 
 -- ALT:HACK: enable for all supported

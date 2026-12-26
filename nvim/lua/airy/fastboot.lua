@@ -27,7 +27,7 @@ o.shortmess:remove { 'F' } -- DFL=filnxtToOF
 
 -- OR: vim.env.MYVIMRC.parent
 -- NOTE:(@xdg/data/site): for nvim-treesitter languages
-o.runtimepath = { MYCONF, vim.env.VIMRUNTIME, vim.fn.stdpath('data')..'/site', MYCONF .. '/after' }
+o.runtimepath = { MYCONF, vim.env.VIMRUNTIME, vim.fn.stdpath('data') .. '/site', MYCONF .. '/after' }
 --DISABLED:(,...): prevent duplicates in &rtp
 --   MAYBE: always treat MYCONF as preload-only and then replace packpath by "/lazy" only
 o.packpath = { MYPLUG .. '/preload', MYCONF }
@@ -44,7 +44,8 @@ o.packpath = { MYPLUG .. '/preload', MYCONF }
 --  MAYBE: use "au BufWipeout :wshada" to store them
 --PERF: reduce .shada file size to ~115kB (5ms) .vs. DFL=660kB (~36ms)
 --  HACK:(edit): source $VIMRUNTIME/plugin/shada.vim | edit /@/xdg_share/nvim/shada/main.shada
-o.shada = { "'50", "<0", "s1", "h", "rterm://" }
+--NOTE: using '150 due to scratch buffers from fugitive often preempt actual files from history
+o.shada = { "'150", "<0", "s1", "h", "rterm://" }
 o.history = 999
 
 
